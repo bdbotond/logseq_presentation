@@ -6,7 +6,7 @@
 
 Convert any Logseq page into a native fullscreen slide presentation, compose multi-page decks in **Presentation Studio**, save decks back into your Logseq graph with `[[Page]]` links, and export to standalone HTML or PDF.
 
-![Presentation Studio Screenshot](20261120_195656.png)
+![Presentation Studio Screenshot](demo.png)
 
 ## Features
 
@@ -18,12 +18,15 @@ Convert any Logseq page into a native fullscreen slide presentation, compose mul
   - **Auto-Split Long Slides**: Overflowing slides automatically break into continuation slides. Add `slide-no-split:: true` to opt out on a specific slide.
 - **Rich Logseq Content**:
   - Markdown tables, blockquotes, highlights (`==text==`, `^^text^^`), task markers (`TODO`, `DOING`, `DONE`, etc.), tags, and clickable `[[Page]]` links.
-  - Images (including local `../assets/` paths and `{:height N, :width N}` sizing) and video/YouTube embeds (`{{video url}}`, `{{youtube url}}`).
+  - Images (`![alt](path)`, `![[wikilink]]`, Org `[[../assets/...]]`, safe `<img>`, `{:height N, :width N}` sizing) with automatic 2–3 column side-by-side grids, `logseq.Assets.makeUrl` + `file://` fallback, and Base64 inlining in HTML/PDF export.
+  - Video, audio, and PDF embeds (`{{video url}}`, `{{youtube url}}`, `{{pdf path}}`, or dragged `.mp4`/`.mp3`/`.pdf` assets).
   - Live block and page embeds (`{{embed ((uuid))}}`, `{{embed [[Page]]}}`, `((uuid))`).
   - Offline syntax-highlighted code blocks (`highlight.js`), KaTeX math (`$...$`, `$$...$$`), and Mermaid diagrams (auto-matched to light/dark themes).
+- **Macro & Tag Filtering**:
+  - Configurable in **Plugin Settings**: strip `{{renderer ...}}` macros (like `{{renderer :better-mermaid}}`) while keeping child diagrams, strip specific `#tags` (default: `reference, card`), skip entire blocks with `#skip` / `#no-slide`, or toggle **Hide #tags** live from the Studio and Player toolbars.
 - **Presentation Studio**:
   - Open from **Presentations** in the left sidebar, the toolbar button, `/Presentation Studio`, or Command Palette.
-  - Assemble slides from whole Logseq pages, individual blocks (with checkbox multi-select), and editable multiline custom markdown.
+  - Assemble slides from live-synced whole Logseq pages (`+ Whole Page` expands all sub-slides in the Slides list with source `[[Page]]` badges and image thumbnails, plus one-click **Unpack** into independent slides), individual blocks, and editable multiline custom markdown.
   - Drag-and-drop reorder slides and content parts, set per-slide layouts (`Default`, `Cover`, `2 Columns`), preview 1:1 WYSIWYG typography with overflow warnings, and edit speaker notes live.
 - **Save & Load in Your Logseq Graph**:
   - Click **Save to Graph** to write your deck to `Presentations/<Deck Title>` with `type:: presentation`, theme/ratio metadata, live `{{embed ...}}` blocks, and `sources:: [[Page A]], [[Page B]]` links so every source page links back in Graph View.
@@ -68,6 +71,16 @@ Any normal Logseq page works out of the box. Use headings and block properties t
 | `slide-layout::` | `default`, `cover`, `two-column` | Sets slide layout (`cover` hides slide footer) |
 | `slide-notes::` | any text | Adds speaker notes (also supports `Notes:` / `#notes` child blocks) |
 | `slide-no-split::` | `true` | Disables automatic splitting for long slides |
+
+## Tutorial Examples
+
+Ready-to-present Logseq markdown pages are included in [`examples/`](examples/):
+
+- [`examples/01-Quick-Start-Tutorial.md`](examples/01-Quick-Start-Tutorial.md) — Slide splitting (`#`, `---`, `#slide`), layouts (`cover`, `two-column`), and speaker notes.
+- [`examples/02-Rich-Media-and-Diagrams.md`](examples/02-Rich-Media-and-Diagrams.md) — Image grids, Mermaid diagrams with `{{renderer :better-mermaid}}` stripping, math, code, and tables.
+- [`examples/03-Studio-and-Tag-Filtering.md`](examples/03-Studio-and-Tag-Filtering.md) — Presentation Studio live-synced whole pages, `Unpack`, tag filtering (`#reference`, `#skip`), and HTML/PDF export.
+
+Copy any file into your Logseq graph's `pages/` folder and click the presentation icon next to its title.
 
 ## Controls & Shortcuts
 

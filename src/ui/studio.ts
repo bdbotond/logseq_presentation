@@ -1,6 +1,8 @@
 import '@logseq/libs';
 import { DeckStore } from '../services/deckStore';
 import { LogseqService } from '../services/logseqService';
+import { getSlideFilterConfig, setHideAllTagsSetting } from '../services/settings';
+import { extractSlideImageUrls, slideBlocksToDeckParts } from '../services/slideParser';
 import type {
   AspectRatio,
   DeckContentPart,
@@ -8,12 +10,19 @@ import type {
   PageBlockOutlineItem,
   PresentationDeck,
   SlideLayout,
+  SlideNode,
   ThemeId,
 } from '../types';
 import { exportDeckToHtml, printDeckToPdf } from './exporter';
 import { ICONS } from './icons';
 import { PresentationPlayer } from './player';
-import { escapeHtml, hydrateMermaidDiagrams, renderSlideHtml } from './renderer';
+import {
+  attachAssetFallbackHandler,
+  escapeHtml,
+  hydrateMermaidDiagrams,
+  isSafeUrl,
+  renderSlideHtml,
+} from './renderer';
 import {
   applyLogseqThemeVars,
   getAspectRatioClass,
@@ -22,6 +31,8 @@ import {
   renderAspectRatioOptionsHtml,
   renderThemeOptionsHtml,
 } from './themes';
+
+const PAGE_BATCH_SIZE = 80;
 
 export class PresentationStudio {
   private static instance: PresentationStudio;
@@ -32,12 +43,16 @@ export class PresentationStudio {
 
   private selectedDeckId: string | null = null;
   private selectedSlideId: string | null = null;
+  private selectedSubSlideIndex = 0;
   private editingPartId: string | null = null;
   private confirmDeleteDeckId: string | null = null;
   private confirmDeleteTimer: number | null = null;
+  private scrollActiveSlideIntoView = false;
+  private renderSeq = 0;
 
   private allPages: string[] = [];
   private pageSearch = '';
+  private pageRenderLimit = PAGE_BATCH_SIZE;
   private inspectedPage: string | null = null;
   private inspectedBlocks: PageBlockOutlineItem[] = [];
   private checkedBlockUuids = new Set<string>();
@@ -73,6 +88,12 @@ export class PresentationStudio {
   restoreBounds(): void {
     if (this.isOpen) {
       this.applyFullWindowStyle();
+    }
+  }
+
+  refreshFromSettings(): void {
+    if (this.isOpen) {
+      void this.render();
     }
   }
 
@@ -115,18 +136,18 @@ export class PresentationStudio {
     const activeDeck = store.getDeck(this.selectedDeckId)!;
     if (!this.selectedSlideId || !activeDeck.slides.some((s) => s.id === this.selectedSlideId)) {
       this.selectedSlideId = activeDeck.slides[0]?.id ?? null;
+      this.selectedSubSlideIndex = 0;
     }
 
+    // Always refresh pages & inspected page blocks so edits made in Logseq appear immediately
     this.allPages = await svc.listPages();
-
-    // Auto-inspect current Logseq page if none selected yet
-    if (!this.inspectedPage) {
-      const currentPage = await svc.getCurrentPageName();
-      if (currentPage) {
-        await this.inspectPage(currentPage, false);
-      } else if (this.allPages.length > 0) {
-        await this.inspectPage(this.allPages[0], false);
-      }
+    const currentPage = await svc.getCurrentPageName();
+    const validInspected =
+      this.inspectedPage &&
+      this.allPages.find((p) => p.toLowerCase() === this.inspectedPage!.toLowerCase());
+    const targetInspect = validInspected || currentPage || this.allPages[0] || null;
+    if (targetInspect) {
+      await this.inspectPage(targetInspect, false);
     }
 
     if (!this.isOpen) return;
@@ -161,8 +182,11 @@ export class PresentationStudio {
   }
 
   private async inspectPage(pageName: string, rerender = true): Promise<void> {
+    const keepChecked = this.inspectedPage === pageName;
     this.inspectedPage = pageName;
-    this.checkedBlockUuids.clear();
+    if (!keepChecked) {
+      this.checkedBlockUuids.clear();
+    }
     this.loadingBlocks = true;
     if (rerender) await this.render();
 
@@ -174,6 +198,12 @@ export class PresentationStudio {
     }
     if (this.inspectedPage !== pageName) return;
     this.inspectedBlocks = blocks;
+    if (keepChecked) {
+      const validUuids = new Set(blocks.map((b) => b.uuid));
+      for (const id of [...this.checkedBlockUuids]) {
+        if (!validUuids.has(id)) this.checkedBlockUuids.delete(id);
+      }
+    }
     this.loadingBlocks = false;
     if (rerender && this.isOpen) await this.render();
   }
@@ -182,24 +212,98 @@ export class PresentationStudio {
     return getThemePolarity(deck?.theme ?? 'logseq', this.logseqMode);
   }
 
+  private getFilteredPages(): string[] {
+    const q = this.pageSearch.trim().toLowerCase();
+    if (!q) return this.allPages;
+    return this.allPages.filter((p) => p.toLowerCase().includes(q));
+  }
+
+  private renderPagesListHtml(filteredPages: string[]): string {
+    if (filteredPages.length === 0) {
+      return `<div class="lsp-empty-hint-sm">No matching pages found.</div>`;
+    }
+    const visible = filteredPages.slice(0, this.pageRenderLimit);
+    const remaining = filteredPages.length - visible.length;
+    const rowsHtml = visible
+      .map(
+        (p) => `
+        <button type="button" class="lsp-page-row ${p === this.inspectedPage ? 'active' : ''}" data-action="inspect-page" data-page="${this.esc(p)}" title="${this.esc(p)}">
+          <span class="lsp-page-name">${this.esc(p)}</span>
+        </button>`
+      )
+      .join('');
+    const moreHtml =
+      remaining > 0
+        ? `<button type="button" class="lsp-show-more-btn" data-action="show-more-pages">Show more (${remaining} more of ${filteredPages.length})</button>`
+        : '';
+    return `${rowsHtml}${moreHtml}`;
+  }
+
+  private renderOutlineBadge(b: PageBlockOutlineItem): string {
+    switch (b.kind) {
+      case 'h1':
+        return '<span class="lsp-kind lsp-kind-h1">H1</span>';
+      case 'h2':
+        return '<span class="lsp-kind lsp-kind-h2">H2</span>';
+      case 'table':
+        return '<span class="lsp-kind lsp-kind-table">TBL</span>';
+      case 'image':
+        return `<span class="lsp-kind lsp-kind-img">IMG${b.mediaCount && b.mediaCount > 1 ? ` ${b.mediaCount}` : ''}</span>`;
+      case 'video':
+        return '<span class="lsp-kind lsp-kind-video">VID</span>';
+      case 'audio':
+        return '<span class="lsp-kind lsp-kind-audio">AUD</span>';
+      case 'pdf':
+        return '<span class="lsp-kind lsp-kind-pdf">PDF</span>';
+      case 'embed':
+        return '<span class="lsp-kind lsp-kind-embed">EMB</span>';
+      case 'code':
+        return '<span class="lsp-kind lsp-kind-code">CODE</span>';
+      default:
+        return '';
+    }
+  }
+
   private async render(): Promise<void> {
     if (!this.isOpen) return;
+    const seq = ++this.renderSeq;
     const store = DeckStore.getInstance();
+    const svc = LogseqService.getInstance();
     const decks = store.getDecks();
     const activeDeck = decks.find((d) => d.id === this.selectedDeckId) ?? decks[0];
     if (activeDeck) this.selectedDeckId = activeDeck.id;
 
-    const activeSlide: DeckSlideEntry | undefined = activeDeck?.slides.find(
-      (s) => s.id === this.selectedSlideId
-    ) ?? activeDeck?.slides[0];
+    const activeSlide: DeckSlideEntry | undefined =
+      activeDeck?.slides.find((s) => s.id === this.selectedSlideId) ?? activeDeck?.slides[0];
     if (activeSlide) this.selectedSlideId = activeSlide.id;
-    else this.selectedSlideId = null;
+    else {
+      this.selectedSlideId = null;
+      this.selectedSubSlideIndex = 0;
+    }
+
+    const { slides: allExpandedSlides, groups } = activeDeck
+      ? await svc.resolveExpandedDeckOutline(activeDeck)
+      : { slides: [] as SlideNode[], groups: [] };
+    const assetUrlMap = await svc.resolveAssetUrlMap(allExpandedSlides, this.graphPath);
+
+    if (seq !== this.renderSeq || !this.isOpen) return;
+
+    const activeGroup = activeSlide
+      ? groups.find((g) => g.entry.id === activeSlide.id)
+      : undefined;
+    const clampedSubIdx = activeGroup
+      ? Math.max(0, Math.min(this.selectedSubSlideIndex, Math.max(0, activeGroup.slides.length - 1)))
+      : 0;
+    this.selectedSubSlideIndex = clampedSubIdx;
+    const activeSlideNode = activeGroup?.slides[clampedSubIdx];
+    const activeGlobalIndex = (activeGroup?.startIndex ?? 0) + clampedSubIdx;
 
     const activeTheme: ThemeId = activeDeck?.theme ?? 'logseq';
     const effectivePolarity = this.getEffectivePolarity(activeDeck);
 
     // Save scroll positions before re-rendering
-    const scrollSlides = this.container?.querySelector('.lsp-col-slides .lsp-col-scroll')?.scrollTop ?? 0;
+    const scrollSlides =
+      this.container?.querySelector('.lsp-col-slides .lsp-col-scroll')?.scrollTop ?? 0;
     const scrollPages = this.container?.querySelector('.lsp-pages-list')?.scrollTop ?? 0;
     const scrollOutline = this.container?.querySelector('.lsp-outline-list')?.scrollTop ?? 0;
 
@@ -207,6 +311,7 @@ export class PresentationStudio {
     const root = document.createElement('div');
     root.className = `lsp-studio-backdrop ${getThemeClasses(activeTheme, this.logseqMode)}`;
     applyLogseqThemeVars(root, activeTheme);
+    attachAssetFallbackHandler(root);
 
     const graphPresPages = this.allPages.filter((p) => /^presentations\//i.test(p));
     const localDeckOptions = decks
@@ -224,18 +329,8 @@ export class PresentationStudio {
           .join('')}</optgroup>`
       : localDeckOptions;
 
-    const filteredPages = this.allPages
-      .filter((p) => !this.pageSearch || p.toLowerCase().includes(this.pageSearch.toLowerCase()))
-      .slice(0, 80);
-
-    const pagesHtml = filteredPages
-      .map(
-        (p) => `
-        <button class="lsp-page-row ${p === this.inspectedPage ? 'active' : ''}" data-action="inspect-page" data-page="${this.esc(p)}" title="${this.esc(p)}">
-          <span class="lsp-page-name">${this.esc(p)}</span>
-        </button>`
-      )
-      .join('');
+    const filteredPages = this.getFilteredPages();
+    const pagesHtml = this.renderPagesListHtml(filteredPages);
 
     const outlineHtml = this.loadingBlocks
       ? `<div class="lsp-empty-hint">Loading page blocks...</div>`
@@ -245,55 +340,107 @@ export class PresentationStudio {
             .map((b) => {
               const checked = this.checkedBlockUuids.has(b.uuid) ? 'checked' : '';
               const pad = Math.min(b.depth, 4) * 14;
-              const badge =
-                b.kind === 'h1'
-                  ? '<span class="lsp-kind lsp-kind-h1">H1</span>'
-                  : b.kind === 'h2'
-                    ? '<span class="lsp-kind lsp-kind-h2">H2</span>'
-                    : b.kind === 'table'
-                      ? '<span class="lsp-kind lsp-kind-table">TBL</span>'
-                      : b.kind === 'image'
-                        ? '<span class="lsp-kind lsp-kind-img">IMG</span>'
-                        : b.kind === 'code'
-                          ? '<span class="lsp-kind lsp-kind-code">CODE</span>'
-                          : '';
-              const childHint = b.childCount > 0 ? `<span class="lsp-child-count">+${b.childCount}</span>` : '';
+              const badge = this.renderOutlineBadge(b);
+              const extraImgBadge =
+                (b.kind === 'h1' || b.kind === 'h2' || b.kind === 'table') && b.mediaCount
+                  ? `<span class="lsp-kind lsp-kind-img">IMG ${b.mediaCount}</span>`
+                  : '';
+              const childHint =
+                b.childCount > 0 ? `<span class="lsp-child-count">+${b.childCount}</span>` : '';
               return `
                 <div class="lsp-block-row" style="padding-left:${8 + pad}px">
                   <label class="lsp-block-check-label">
                     <input type="checkbox" class="lsp-block-checkbox" data-uuid="${this.esc(b.uuid)}" ${checked} />
-                    ${badge}
+                    ${badge}${extraImgBadge}
                     <span class="lsp-block-preview">${this.esc(b.preview)}</span>
                     ${childHint}
                   </label>
-                  <button class="lsp-mini-btn" data-action="quick-add-block" data-uuid="${this.esc(b.uuid)}" title="Add this block to current slide">${ICONS.plus}</button>
+                  <button type="button" class="lsp-mini-btn" data-action="quick-add-block" data-uuid="${this.esc(b.uuid)}" title="Add this block to current slide">${ICONS.plus}</button>
                 </div>`;
             })
             .join('');
 
-    const slideStripHtml = activeDeck?.slides.length
-      ? activeDeck.slides
-          .map(
-            (s, idx) => `
-            <div class="lsp-slide-card ${s.id === activeSlide?.id ? 'active' : ''}" draggable="true" data-drag-slide="${idx}" data-action="select-slide" data-slide-id="${this.esc(s.id)}">
-              <div class="lsp-slide-card-top">
-                <span class="lsp-slide-num">${idx + 1}</span>
-                <span class="lsp-slide-card-title">${this.esc(s.title)}</span>
-              </div>
-              <div class="lsp-slide-card-meta">
-                <span>${s.parts.length} part${s.parts.length === 1 ? '' : 's'}</span>
-                <div class="lsp-slide-card-btns">
-                  <button class="lsp-mini-btn" data-action="move-slide-up" data-index="${idx}" title="Move up">${ICONS.up}</button>
-                  <button class="lsp-mini-btn" data-action="move-slide-down" data-index="${idx}" title="Move down">${ICONS.down}</button>
-                  <button class="lsp-mini-btn lsp-danger" data-action="delete-slide" data-slide-id="${this.esc(s.id)}" title="Delete slide">${ICONS.trash}</button>
-                </div>
-              </div>
-            </div>`
-          )
+    const slideStripHtml = groups.length
+      ? groups
+          .map((group) => {
+            const { entry, entryIndex, startIndex, slides } = group;
+            const subTotal = slides.length;
+            return slides
+              .map((sNode, subIdx) => {
+                const globalNum = startIndex + subIdx + 1;
+                const isCardActive = entry.id === activeSlide?.id && subIdx === clampedSubIdx;
+                const imgs = extractSlideImageUrls(sNode, this.graphPath, assetUrlMap).filter(
+                  isSafeUrl
+                );
+                const fallbackImgs = extractSlideImageUrls(sNode, this.graphPath).filter(isSafeUrl);
+                const thumbSrc = imgs[0];
+                const thumbFallback =
+                  fallbackImgs[0] && fallbackImgs[0] !== thumbSrc ? fallbackImgs[0] : '';
+
+                const sourceRowHtml =
+                  sNode.sourcePage || subTotal > 1
+                    ? `<div class="lsp-slide-source-row">
+                        ${
+                          sNode.sourcePage
+                            ? `<span class="lsp-slide-source-pill" title="Source page: ${this.esc(sNode.sourcePage)}">[[${this.esc(sNode.sourcePage)}]]</span>`
+                            : ''
+                        }
+                        ${
+                          subTotal > 1
+                            ? `<span class="lsp-slide-subpill">Slide ${subIdx + 1}/${subTotal}</span>`
+                            : ''
+                        }
+                      </div>`
+                    : '';
+
+                const thumbHtml = thumbSrc
+                  ? `<div class="lsp-slide-card-preview">
+                      <div class="lsp-slide-thumb-wrap">
+                        <img class="lsp-slide-thumb" src="${this.esc(thumbSrc)}"${
+                          thumbFallback ? ` data-fallback-src="${this.esc(thumbFallback)}"` : ''
+                        } alt="" loading="lazy" />
+                        ${
+                          imgs.length > 1
+                            ? `<span class="lsp-slide-img-badge">+${imgs.length - 1}</span>`
+                            : ''
+                        }
+                      </div>
+                      <span>${imgs.length} image${imgs.length === 1 ? '' : 's'}</span>
+                    </div>`
+                  : '';
+
+                const hasLivePagePart = entry.parts.some((p) => p.kind === 'page');
+                const leftMetaHtml =
+                  subTotal > 1 || hasLivePagePart
+                    ? `<button type="button" class="lsp-unpack-btn" data-action="unpack-slide" data-slide-id="${this.esc(entry.id)}" data-sub-index="${subIdx}" title="Convert live page into independent editable slide blocks">${subTotal > 1 ? `Unpack (${subTotal})` : 'Unpack'}</button>`
+                    : `<span>${entry.parts.length} part${entry.parts.length === 1 ? '' : 's'}</span>`;
+
+                return `
+                  <div class="lsp-slide-card ${isCardActive ? 'active' : ''}" draggable="true" data-drag-slide="${entryIndex}" data-action="select-slide" data-slide-id="${this.esc(entry.id)}" data-sub-index="${subIdx}">
+                    <div class="lsp-slide-card-top">
+                      <span class="lsp-slide-num">${globalNum}</span>
+                      <span class="lsp-slide-card-title">${this.esc(sNode.title)}</span>
+                    </div>
+                    ${sourceRowHtml}
+                    ${thumbHtml}
+                    <div class="lsp-slide-card-meta">
+                      ${leftMetaHtml}
+                      <div class="lsp-slide-card-btns">
+                        <button type="button" class="lsp-mini-btn" data-action="move-slide-up" data-index="${entryIndex}" title="Move up">${ICONS.up}</button>
+                        <button type="button" class="lsp-mini-btn" data-action="move-slide-down" data-index="${entryIndex}" title="Move down">${ICONS.down}</button>
+                        <button type="button" class="lsp-mini-btn lsp-danger" data-action="delete-slide" data-slide-id="${this.esc(entry.id)}" title="Delete slide">${ICONS.trash}</button>
+                      </div>
+                    </div>
+                  </div>`;
+              })
+              .join('');
+          })
           .join('')
       : `<div class="lsp-empty-hint">No slides yet. Pick a page or blocks on the right, or click "+ Blank".</div>`;
 
-    const editingPart = activeSlide?.parts.find((p) => p.id === this.editingPartId && p.kind === 'custom');
+    const editingPart = activeSlide?.parts.find(
+      (p) => p.id === this.editingPartId && p.kind === 'custom'
+    );
     if (this.editingPartId && !editingPart) this.editingPartId = null;
 
     const partsListHtml = activeSlide?.parts.length
@@ -306,14 +453,18 @@ export class PresentationStudio {
                 ${p.pageName ? `<strong>${this.esc(p.pageName)}</strong>: ` : ''}${this.esc(p.label)}
               </span>
               <div class="lsp-part-actions">
-                <button class="lsp-mini-btn" data-action="move-part-up" data-index="${idx}" title="Move up">${ICONS.up}</button>
-                <button class="lsp-mini-btn" data-action="move-part-down" data-index="${idx}" title="Move down">${ICONS.down}</button>
-                <button class="lsp-mini-btn lsp-danger" data-action="remove-part" data-part-id="${this.esc(p.id)}" title="Remove">${ICONS.trash}</button>
+                <button type="button" class="lsp-mini-btn" data-action="move-part-up" data-index="${idx}" title="Move up">${ICONS.up}</button>
+                <button type="button" class="lsp-mini-btn" data-action="move-part-down" data-index="${idx}" title="Move down">${ICONS.down}</button>
+                <button type="button" class="lsp-mini-btn lsp-danger" data-action="remove-part" data-part-id="${this.esc(p.id)}" title="Remove">${ICONS.trash}</button>
               </div>
             </div>`
           )
           .join('')
       : `<div class="lsp-empty-hint-sm">Empty slide — select blocks from the right panel or add custom markdown below.</div>`;
+
+    const activeSubTotal = activeGroup?.slides.length ?? 1;
+    const activeHasPagePart = Boolean(activeSlide?.parts.some((p) => p.kind === 'page'));
+    const hideAllTags = getSlideFilterConfig().hideAllTags;
 
     root.innerHTML = `
       <div class="lsp-studio-shell">
@@ -332,6 +483,10 @@ export class PresentationStudio {
             <select class="lsp-select lsp-select-xs" id="lsp-deck-ratio" title="Aspect Ratio">
               ${renderAspectRatioOptionsHtml(activeDeck?.aspectRatio)}
             </select>
+            <label class="lsp-inline-toggle" title="Hide all #tags on slides (synced with Plugin Settings)">
+              <input type="checkbox" id="lsp-hide-tags-toggle" ${hideAllTags ? 'checked' : ''} />
+              <span>Hide #tags</span>
+            </label>
             <button type="button" class="lsp-btn" data-action="new-deck" title="New Deck">${ICONS.plus} New</button>
             <button type="button" class="lsp-btn" data-action="export-json" title="Backup Deck JSON">JSON</button>
             <button type="button" class="lsp-btn" data-action="import-json" title="Import Deck JSON">Import</button>
@@ -341,14 +496,14 @@ export class PresentationStudio {
           </div>
 
           <div class="lsp-studio-actions">
-            <button type="button" class="lsp-btn" data-action="save-to-graph" ${!activeDeck?.slides.length ? 'disabled' : ''} title="Save presentation as a Logseq page with [[Page]] links">
+            <button type="button" class="lsp-btn" data-action="save-to-graph" ${!allExpandedSlides.length ? 'disabled' : ''} title="Save presentation as a Logseq page with [[Page]] links">
               Save to Graph
             </button>
-            <button type="button" class="lsp-btn lsp-btn-primary" data-action="present-deck" ${!activeDeck?.slides.length ? 'disabled' : ''}>
+            <button type="button" class="lsp-btn lsp-btn-primary" data-action="present-deck" ${!allExpandedSlides.length ? 'disabled' : ''}>
               ${ICONS.play} Present
             </button>
-            <button type="button" class="lsp-btn" data-action="export-html" ${!activeDeck?.slides.length ? 'disabled' : ''}>${ICONS.download} HTML</button>
-            <button type="button" class="lsp-btn" data-action="export-pdf" ${!activeDeck?.slides.length ? 'disabled' : ''}>${ICONS.download} PDF</button>
+            <button type="button" class="lsp-btn" data-action="export-html" ${!allExpandedSlides.length ? 'disabled' : ''}>${ICONS.download} HTML</button>
+            <button type="button" class="lsp-btn" data-action="export-pdf" ${!allExpandedSlides.length ? 'disabled' : ''}>${ICONS.download} PDF</button>
             <button type="button" class="lsp-btn-icon" data-action="close" title="Close (Esc)">${ICONS.close}</button>
           </div>
         </header>
@@ -357,8 +512,8 @@ export class PresentationStudio {
           <!-- Left: Slide Filmstrip -->
           <aside class="lsp-studio-col lsp-col-slides">
             <div class="lsp-col-header">
-              <span>Slides (${activeDeck?.slides.length ?? 0})</span>
-              <button class="lsp-btn lsp-btn-sm" data-action="new-blank-slide">${ICONS.plus} Blank</button>
+              <span>Slides (${allExpandedSlides.length})</span>
+              <button type="button" class="lsp-btn lsp-btn-sm" data-action="new-blank-slide">${ICONS.plus} Blank</button>
             </div>
             <div class="lsp-col-scroll">${slideStripHtml}</div>
           </aside>
@@ -369,13 +524,18 @@ export class PresentationStudio {
               activeSlide
                 ? `
               <div class="lsp-canvas-toolbar">
-                <input type="text" class="lsp-input lsp-slide-title-input" id="lsp-slide-title" value="${this.esc(activeSlide.title)}" placeholder="Slide Title" />
+                <input type="text" class="lsp-input lsp-slide-title-input" id="lsp-slide-title" value="${this.esc(activeSubTotal > 1 && activeSlideNode ? activeSlideNode.title : activeSlide.title)}" ${activeSubTotal > 1 ? 'readonly title="Unpack slides to rename individual sub-slides"' : ''} placeholder="Slide Title" />
+                ${
+                  activeSubTotal > 1 || activeHasPagePart
+                    ? `<button type="button" class="lsp-btn lsp-btn-sm" data-action="unpack-slide" data-slide-id="${this.esc(activeSlide.id)}" data-sub-index="${clampedSubIdx}" title="Convert into editable block slides">${activeSubTotal > 1 ? `Unpack (${clampedSubIdx + 1}/${activeSubTotal})` : 'Unpack'}</button>`
+                    : ''
+                }
                 <select class="lsp-select lsp-select-sm" id="lsp-slide-layout" title="Slide Layout">
                   <option value="default" ${!activeSlide.layout || activeSlide.layout === 'default' ? 'selected' : ''}>Default</option>
                   <option value="cover" ${activeSlide.layout === 'cover' ? 'selected' : ''}>Cover</option>
                   <option value="two-column" ${activeSlide.layout === 'two-column' ? 'selected' : ''}>2 Columns</option>
                 </select>
-                <button class="lsp-btn lsp-btn-sm" data-action="present-from-here">${ICONS.play} From here</button>
+                <button type="button" class="lsp-btn lsp-btn-sm" data-action="present-from-here">${ICONS.play} From here</button>
               </div>
               <div class="lsp-canvas-preview-wrap">
                 <div class="lsp-slide-frame lsp-preview-frame ${getAspectRatioClass(activeDeck?.aspectRatio)}" id="lsp-live-preview">
@@ -389,14 +549,14 @@ export class PresentationStudio {
                   <div class="lsp-custom-add-row">
                     <textarea class="lsp-textarea lsp-custom-textarea" id="lsp-custom-md" rows="2" placeholder="Add ## Subtitle, bullets, or markdown (Ctrl+Enter to save)...">${this.esc(editingPart?.customMarkdown || '')}</textarea>
                     <div class="lsp-custom-btns">
-                      <button class="lsp-btn lsp-btn-primary" data-action="add-custom-part">${editingPart ? 'Save' : 'Add'}</button>
-                      ${editingPart ? `<button class="lsp-btn lsp-btn-sm" data-action="cancel-edit-part">Cancel</button>` : ''}
+                      <button type="button" class="lsp-btn lsp-btn-primary" data-action="add-custom-part">${editingPart ? 'Save' : 'Add'}</button>
+                      ${editingPart ? `<button type="button" class="lsp-btn lsp-btn-sm" data-action="cancel-edit-part">Cancel</button>` : ''}
                     </div>
                   </div>
                 </div>
                 <div class="lsp-inspector-block lsp-notes-box">
                   <div class="lsp-sp-label">Speaker Notes</div>
-                  <textarea class="lsp-textarea" id="lsp-slide-notes" rows="2" placeholder="Notes visible with 'S' while presenting...">${this.esc(activeSlide.notes || '')}</textarea>
+                  <textarea class="lsp-textarea" id="lsp-slide-notes" rows="2" placeholder="Notes visible with 'S' while presenting...">${this.esc(activeSlide.notes || activeSlideNode?.notes || '')}</textarea>
                 </div>
               </div>
             `
@@ -407,8 +567,11 @@ export class PresentationStudio {
           <!-- Right: Logseq Page & Block Picker -->
           <aside class="lsp-studio-col lsp-col-picker">
             <div class="lsp-col-header">
-              <span>Pages & Content</span>
-              <button class="lsp-btn lsp-btn-sm" data-action="inspect-current-page">Current Page</button>
+              <span>Pages & Content (${this.allPages.length})</span>
+              <div class="lsp-slide-card-btns">
+                <button type="button" class="lsp-btn lsp-btn-sm" data-action="refresh-pages" title="Refresh pages and blocks">${ICONS.refresh}</button>
+                <button type="button" class="lsp-btn lsp-btn-sm" data-action="inspect-current-page">Current Page</button>
+              </div>
             </div>
             <div class="lsp-picker-search">
               <input type="text" class="lsp-input" id="lsp-page-search" value="${this.esc(this.pageSearch)}" placeholder="Search Logseq pages..." />
@@ -418,16 +581,16 @@ export class PresentationStudio {
               <span class="lsp-outline-title" title="${this.esc(this.inspectedPage || '')}">${this.esc(this.inspectedPage || 'Select a page')}</span>
               ${
                 this.inspectedPage
-                  ? `<button class="lsp-btn lsp-btn-sm lsp-btn-primary" data-action="add-whole-page" title="Import all # slides from this page">+ Whole Page</button>`
+                  ? `<button type="button" class="lsp-btn lsp-btn-sm lsp-btn-primary" data-action="add-whole-page" title="Add live-synced whole page and expand all its slides">+ Whole Page</button>`
                   : ''
               }
             </div>
             <div class="lsp-outline-list">${outlineHtml}</div>
             <div class="lsp-outline-footer">
-              <button class="lsp-btn lsp-btn-primary lsp-grow" data-action="new-slide-from-checked" ${this.checkedBlockUuids.size === 0 ? 'disabled' : ''}>
+              <button type="button" class="lsp-btn lsp-btn-primary lsp-grow" data-action="new-slide-from-checked" ${this.checkedBlockUuids.size === 0 ? 'disabled' : ''}>
                 + New Slide (${this.checkedBlockUuids.size})
               </button>
-              <button class="lsp-btn lsp-grow" data-action="append-checked" ${this.checkedBlockUuids.size === 0 || !activeSlide ? 'disabled' : ''}>
+              <button type="button" class="lsp-btn lsp-grow" data-action="append-checked" ${this.checkedBlockUuids.size === 0 || !activeSlide ? 'disabled' : ''}>
                 + To Slide
               </button>
             </div>
@@ -436,59 +599,66 @@ export class PresentationStudio {
       </div>
     `;
 
-    this.bindEvents(root, activeDeck, activeSlide);
+    this.bindEvents(
+      root,
+      activeDeck,
+      activeSlide,
+      activeGlobalIndex,
+      allExpandedSlides,
+      assetUrlMap
+    );
     document.body.appendChild(root);
     this.container = root;
 
-    // Restore scroll positions
-    const slidesEl = root.querySelector('.lsp-col-slides .lsp-col-scroll');
-    const pagesEl = root.querySelector('.lsp-pages-list');
-    const outlineEl = root.querySelector('.lsp-outline-list');
-    if (slidesEl) slidesEl.scrollTop = scrollSlides;
+    // Restore scroll positions (or scroll newly added slide card into view)
+    const slidesEl = root.querySelector<HTMLElement>('.lsp-col-slides .lsp-col-scroll');
+    const pagesEl = root.querySelector<HTMLElement>('.lsp-pages-list');
+    const outlineEl = root.querySelector<HTMLElement>('.lsp-outline-list');
+    if (slidesEl) {
+      slidesEl.scrollTop = scrollSlides;
+      if (this.scrollActiveSlideIntoView) {
+        this.scrollActiveSlideIntoView = false;
+        root
+          .querySelector<HTMLElement>('.lsp-slide-card.active')
+          ?.scrollIntoView({ block: 'nearest' });
+      }
+    }
     if (pagesEl) pagesEl.scrollTop = scrollPages;
     if (outlineEl) outlineEl.scrollTop = scrollOutline;
 
-    if (activeSlide && activeDeck) {
-      const idx = Math.max(
-        0,
-        activeDeck.slides.findIndex((s) => s.id === activeSlide.id)
-      );
-      await this.renderLivePreview(root, activeSlide, effectivePolarity, {
+    if (activeSlideNode && activeDeck) {
+      await this.renderLivePreview(root, activeSlideNode, effectivePolarity, {
         deckTitle: activeDeck.title,
-        slideIndex: idx,
-        slideTotal: activeDeck.slides.length,
+        slideIndex: activeGlobalIndex,
+        slideTotal: allExpandedSlides.length,
         aspectRatio: activeDeck.aspectRatio ?? '16:9',
+        assetUrlMap,
+        hideAllTags,
       });
     }
   }
 
   private async renderLivePreview(
     root: HTMLElement,
-    slideEntry: DeckSlideEntry,
+    slideNode: SlideNode,
     polarity: 'light' | 'dark' = 'light',
-    meta?: { deckTitle: string; slideIndex: number; slideTotal: number; aspectRatio: AspectRatio }
+    meta: {
+      deckTitle: string;
+      slideIndex: number;
+      slideTotal: number;
+      aspectRatio: AspectRatio;
+      assetUrlMap: ReadonlyMap<string, string>;
+      hideAllTags: boolean;
+    }
   ): Promise<void> {
     const previewEl = root.querySelector<HTMLElement>('#lsp-live-preview');
     if (!previewEl) return;
 
     try {
-      const resolvedSlides = await LogseqService.getInstance().resolveDeckSlideEntry(slideEntry);
-      if (this.container !== root) return;
-      const first = resolvedSlides[0];
-      if (!first) {
-        previewEl.innerHTML = `<div class="lsp-empty-hint">Empty slide.</div>`;
-        return;
-      }
-      previewEl.innerHTML = renderSlideHtml(first, this.graphPath, meta);
-      if (resolvedSlides.length > 1) {
-        const badge = document.createElement('div');
-        badge.className = 'lsp-multi-slide-badge';
-        badge.textContent = `Expands into ${resolvedSlides.length} slides when presenting`;
-        previewEl.prepend(badge);
-      }
+      previewEl.innerHTML = renderSlideHtml(slideNode, this.graphPath, meta);
       await hydrateMermaidDiagrams(previewEl, polarity);
       if (this.container !== root) return;
-      if (meta?.aspectRatio !== 'fluid' && previewEl.scrollHeight > previewEl.clientHeight + 8) {
+      if (meta.aspectRatio !== 'fluid' && previewEl.scrollHeight > previewEl.clientHeight + 8) {
         const warn = document.createElement('div');
         warn.className = 'lsp-overflow-badge';
         warn.textContent = 'Content overflows frame — consider splitting or switching to Fluid';
@@ -514,8 +684,11 @@ export class PresentationStudio {
 
   private bindEvents(
     root: HTMLElement,
-    activeDeck?: PresentationDeck,
-    activeSlide?: DeckSlideEntry
+    activeDeck: PresentationDeck | undefined,
+    activeSlide: DeckSlideEntry | undefined,
+    activeGlobalIndex: number,
+    allExpandedSlides: SlideNode[],
+    assetUrlMap: ReadonlyMap<string, string>
   ): void {
     const store = DeckStore.getInstance();
     const svc = LogseqService.getInstance();
@@ -530,6 +703,7 @@ export class PresentationStudio {
           const deck = await store.loadOrReplaceGraphDeck(loaded);
           this.selectedDeckId = deck.id;
           this.selectedSlideId = deck.slides[0]?.id ?? null;
+          this.selectedSubSlideIndex = 0;
           this.editingPartId = null;
           logseq.UI.showMsg(`Loaded from graph: [[${pageName}]]`, 'success');
         } else {
@@ -541,6 +715,7 @@ export class PresentationStudio {
       this.selectedDeckId = val;
       const d = store.getDeck(this.selectedDeckId);
       this.selectedSlideId = d?.slides[0]?.id ?? null;
+      this.selectedSubSlideIndex = 0;
       this.editingPartId = null;
       await this.render();
     });
@@ -549,9 +724,9 @@ export class PresentationStudio {
       if (!activeDeck) return;
       const val = (e.target as HTMLInputElement).value;
       await store.renameDeck(activeDeck.id, val);
-      const opt = Array.from(root.querySelectorAll<HTMLOptionElement>('#lsp-deck-select option')).find(
-        (o) => o.value === activeDeck.id
-      );
+      const opt = Array.from(
+        root.querySelectorAll<HTMLOptionElement>('#lsp-deck-select option')
+      ).find((o) => o.value === activeDeck.id);
       if (opt) opt.textContent = `${activeDeck.title} (${activeDeck.slides.length})`;
       const footerTitle = root.querySelector<HTMLElement>('.lsp-slide-footer-title');
       if (footerTitle) footerTitle.textContent = activeDeck.title;
@@ -572,9 +747,16 @@ export class PresentationStudio {
       await this.render();
     });
 
+    root.querySelector('#lsp-hide-tags-toggle')?.addEventListener('change', async (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      setHideAllTagsSetting(checked);
+      await this.render();
+    });
+
     root.querySelector('#lsp-slide-title')?.addEventListener('input', async (e) => {
-      if (!activeDeck || !activeSlide) return;
-      const val = (e.target as HTMLInputElement).value;
+      const inputEl = e.target as HTMLInputElement;
+      if (!activeDeck || !activeSlide || inputEl.readOnly) return;
+      const val = inputEl.value;
       await store.updateSlide(activeDeck.id, activeSlide.id, { title: val });
       const card = Array.from(root.querySelectorAll<HTMLElement>('.lsp-slide-card')).find(
         (c) => c.dataset.slideId === activeSlide.id
@@ -679,22 +861,27 @@ export class PresentationStudio {
       });
     });
 
+    const pagesListEl = root.querySelector<HTMLElement>('.lsp-pages-list');
     const searchInput = root.querySelector<HTMLInputElement>('#lsp-page-search');
     searchInput?.addEventListener('input', (e) => {
       this.pageSearch = (e.target as HTMLInputElement).value;
-      const listEl = root.querySelector('.lsp-pages-list');
-      if (listEl) {
-        const filtered = this.allPages
-          .filter((p) => !this.pageSearch || p.toLowerCase().includes(this.pageSearch.toLowerCase()))
-          .slice(0, 80);
-        listEl.innerHTML = filtered
-          .map(
-            (p) => `
-            <button class="lsp-page-row ${p === this.inspectedPage ? 'active' : ''}" data-action="inspect-page" data-page="${this.esc(p)}" title="${this.esc(p)}">
-              <span class="lsp-page-name">${this.esc(p)}</span>
-            </button>`
-          )
-          .join('');
+      this.pageRenderLimit = PAGE_BATCH_SIZE;
+      if (pagesListEl) {
+        pagesListEl.scrollTop = 0;
+        pagesListEl.innerHTML = this.renderPagesListHtml(this.getFilteredPages());
+      }
+    });
+
+    // Incremental scroll pagination so large graphs render fast while exposing 100% of pages
+    pagesListEl?.addEventListener('scroll', () => {
+      if (pagesListEl.scrollTop + pagesListEl.clientHeight >= pagesListEl.scrollHeight - 36) {
+        const filtered = this.getFilteredPages();
+        if (this.pageRenderLimit < filtered.length) {
+          const prevScroll = pagesListEl.scrollTop;
+          this.pageRenderLimit += PAGE_BATCH_SIZE;
+          pagesListEl.innerHTML = this.renderPagesListHtml(filtered);
+          pagesListEl.scrollTop = prevScroll;
+        }
       }
     });
 
@@ -717,257 +904,298 @@ export class PresentationStudio {
 
     root.addEventListener('click', async (e) => {
       try {
-      const targetEl = e.target as Element | null;
-      if (!targetEl) return;
-      const pageRef = targetEl.closest<HTMLElement>('[data-page-ref]');
-      if (pageRef?.dataset.pageRef) {
-        await this.inspectPage(pageRef.dataset.pageRef);
-        return;
-      }
-
-      const btn = targetEl.closest<HTMLElement>('[data-action]');
-      if (!btn || (btn as HTMLButtonElement).disabled) return;
-      const action = btn.dataset.action;
-
-      if (action === 'close') {
-        this.close();
-      } else if (action === 'new-deck') {
-        const deck = await store.createDeck(`Presentation ${store.getDecks().length + 1}`);
-        this.selectedDeckId = deck.id;
-        this.selectedSlideId = null;
-        this.editingPartId = null;
-        this.clearDeleteConfirm();
-        await this.render();
-      } else if (action === 'export-json' && activeDeck) {
-        const json = JSON.stringify(activeDeck, null, 2);
-        const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        const safeName =
-          activeDeck.title
-            .toLowerCase()
-            .replace(/[^a-z0-9-_]+/g, '-')
-            .replace(/^-+|-+$/g, '') || 'deck';
-        a.href = url;
-        a.download = `${safeName}.deck.json`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-        logseq.UI.showMsg(`Exported "${safeName}.deck.json".`, 'success');
-      } else if (action === 'import-json') {
-        const input = document.createElement('input');
-        input.type = 'file';
-        input.accept = '.json,application/json';
-        input.style.display = 'none';
-        document.body.appendChild(input);
-        const cleanup = () => input.remove();
-        input.onchange = async () => {
-          const file = input.files?.[0];
-          cleanup();
-          if (!file) return;
-          try {
-            const text = await file.text();
-            const imported = await store.importDeckJson(text);
-            this.selectedDeckId = imported.id;
-            this.selectedSlideId = imported.slides[0]?.id ?? null;
-            this.editingPartId = null;
-            await this.render();
-            logseq.UI.showMsg(`Imported "${imported.title}".`, 'success');
-          } catch {
-            logseq.UI.showMsg('Invalid deck JSON file.', 'error');
-          }
-        };
-        input.addEventListener('cancel', cleanup);
-        input.click();
-      } else if (action === 'delete-deck' && activeDeck) {
-        if (this.confirmDeleteDeckId !== activeDeck.id) {
-          this.confirmDeleteDeckId = activeDeck.id;
-          if (this.confirmDeleteTimer !== null) window.clearTimeout(this.confirmDeleteTimer);
-          this.confirmDeleteTimer = window.setTimeout(() => {
-            this.confirmDeleteDeckId = null;
-            this.confirmDeleteTimer = null;
-            if (this.isOpen) this.render();
-          }, 3500);
-          await this.render();
+        const targetEl = e.target as Element | null;
+        if (!targetEl) return;
+        const pageRef = targetEl.closest<HTMLElement>('[data-page-ref]');
+        if (pageRef?.dataset.pageRef) {
+          await this.inspectPage(pageRef.dataset.pageRef);
           return;
         }
-        this.clearDeleteConfirm();
-        await store.deleteDeck(activeDeck.id);
-        let decks = store.getDecks();
-        if (decks.length === 0) {
-          decks = [await store.createDeck('My Presentation')];
-        }
-        this.selectedDeckId = decks[0].id;
-        this.selectedSlideId = decks[0].slides[0]?.id ?? null;
-        this.editingPartId = null;
-        await this.render();
-      } else if (action === 'save-to-graph' && activeDeck) {
-        const pageName = await svc.saveDeckToGraph(activeDeck);
-        this.allPages = await svc.listPages();
-        logseq.UI.showMsg(`Saved presentation to graph: [[${pageName}]]`, 'success');
-        await this.render();
-      } else if (action === 'new-blank-slide' && activeDeck) {
-        const created = await store.addSlide(activeDeck.id, `Slide ${activeDeck.slides.length + 1}`);
-        if (created) this.selectedSlideId = created.id;
-        this.editingPartId = null;
-        await this.render();
-      } else if (action === 'select-slide' && btn.dataset.slideId) {
-        this.selectedSlideId = btn.dataset.slideId;
-        this.editingPartId = null;
-        await this.render();
-      } else if (action === 'delete-slide' && activeDeck && btn.dataset.slideId) {
-        e.stopPropagation();
-        await store.removeSlide(activeDeck.id, btn.dataset.slideId);
-        if (this.selectedSlideId === btn.dataset.slideId) {
-          this.selectedSlideId = activeDeck.slides[0]?.id ?? null;
-        }
-        await this.render();
-      } else if (action === 'move-slide-up' && activeDeck) {
-        e.stopPropagation();
-        const idx = Number(btn.dataset.index);
-        await store.moveSlide(activeDeck.id, idx, idx - 1);
-        await this.render();
-      } else if (action === 'move-slide-down' && activeDeck) {
-        e.stopPropagation();
-        const idx = Number(btn.dataset.index);
-        await store.moveSlide(activeDeck.id, idx, idx + 1);
-        await this.render();
-      } else if (action === 'inspect-page' && btn.dataset.page) {
-        await this.inspectPage(btn.dataset.page);
-      } else if (action === 'inspect-current-page') {
-        const cur = await svc.getCurrentPageName();
-        if (cur) await this.inspectPage(cur);
-        else logseq.UI.showMsg('No active page in Logseq.', 'warning');
-      } else if (action === 'add-whole-page' && activeDeck && this.inspectedPage) {
-        // Parse logical # slides without auto-splitting so continuation chunks are not duplicated
-        const pageSlides = await svc.fetchPageSlides(this.inspectedPage, { autoSplit: false });
-        if (pageSlides.length <= 1) {
+
+        const btn = targetEl.closest<HTMLElement>('[data-action]');
+        if (!btn || (btn as HTMLButtonElement).disabled) return;
+        const action = btn.dataset.action;
+
+        if (action === 'close') {
+          this.close();
+        } else if (action === 'new-deck') {
+          const deck = await store.createDeck(`Presentation ${store.getDecks().length + 1}`);
+          this.selectedDeckId = deck.id;
+          this.selectedSlideId = null;
+          this.selectedSubSlideIndex = 0;
+          this.editingPartId = null;
+          this.clearDeleteConfirm();
+          await this.render();
+        } else if (action === 'export-json' && activeDeck) {
+          const json = JSON.stringify(activeDeck, null, 2);
+          const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          const safeName =
+            activeDeck.title
+              .toLowerCase()
+              .replace(/[^a-z0-9-_]+/g, '-')
+              .replace(/^-+|-+$/g, '') || 'deck';
+          a.href = url;
+          a.download = `${safeName}.deck.json`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          logseq.UI.showMsg(`Exported "${safeName}.deck.json".`, 'success');
+        } else if (action === 'import-json') {
+          const input = document.createElement('input');
+          input.type = 'file';
+          input.accept = '.json,application/json';
+          input.style.display = 'none';
+          document.body.appendChild(input);
+          const cleanup = () => input.remove();
+          input.onchange = async () => {
+            const file = input.files?.[0];
+            cleanup();
+            if (!file) return;
+            try {
+              const text = await file.text();
+              const imported = await store.importDeckJson(text);
+              this.selectedDeckId = imported.id;
+              this.selectedSlideId = imported.slides[0]?.id ?? null;
+              this.selectedSubSlideIndex = 0;
+              this.editingPartId = null;
+              await this.render();
+              logseq.UI.showMsg(`Imported "${imported.title}".`, 'success');
+            } catch {
+              logseq.UI.showMsg('Invalid deck JSON file.', 'error');
+            }
+          };
+          input.addEventListener('cancel', cleanup);
+          input.click();
+        } else if (action === 'delete-deck' && activeDeck) {
+          if (this.confirmDeleteDeckId !== activeDeck.id) {
+            this.confirmDeleteDeckId = activeDeck.id;
+            if (this.confirmDeleteTimer !== null) window.clearTimeout(this.confirmDeleteTimer);
+            this.confirmDeleteTimer = window.setTimeout(() => {
+              this.confirmDeleteDeckId = null;
+              this.confirmDeleteTimer = null;
+              if (this.isOpen) this.render();
+            }, 3500);
+            await this.render();
+            return;
+          }
+          this.clearDeleteConfirm();
+          await store.deleteDeck(activeDeck.id);
+          let decks = store.getDecks();
+          if (decks.length === 0) {
+            decks = [await store.createDeck('My Presentation')];
+          }
+          this.selectedDeckId = decks[0].id;
+          this.selectedSlideId = decks[0].slides[0]?.id ?? null;
+          this.selectedSubSlideIndex = 0;
+          this.editingPartId = null;
+          await this.render();
+        } else if (action === 'save-to-graph' && activeDeck) {
+          const pageName = await svc.saveDeckToGraph(activeDeck);
+          this.allPages = await svc.listPages();
+          logseq.UI.showMsg(`Saved presentation to graph: [[${pageName}]]`, 'success');
+          await this.render();
+        } else if (action === 'new-blank-slide' && activeDeck) {
           const created = await store.addSlide(
             activeDeck.id,
-            pageSlides[0]?.title || this.inspectedPage,
-            [{ kind: 'page', pageName: this.inspectedPage, label: this.inspectedPage }],
-            pageSlides[0]?.notes,
-            pageSlides[0]?.layout
+            `Slide ${activeDeck.slides.length + 1}`
           );
-          if (created) this.selectedSlideId = created.id;
-        } else {
-          const topLevelUuids = new Set(
-            this.inspectedBlocks.filter((b) => b.depth === 0).map((b) => b.uuid)
-          );
-          let firstCreatedId: string | null = null;
-          for (const s of pageSlides) {
-            const parts: Omit<DeckContentPart, 'id'>[] = [];
-            const seen = new Set<string>();
-            if (s.sourceUuid) {
-              seen.add(s.sourceUuid);
-              parts.push({
-                kind: 'block',
-                pageName: this.inspectedPage,
-                blockUuid: s.sourceUuid,
-                label: s.title,
-              });
-            }
-            for (const b of s.bodyBlocks) {
-              if (b.uuid && !seen.has(b.uuid) && (!s.sourceUuid || topLevelUuids.has(b.uuid))) {
-                seen.add(b.uuid);
-                parts.push({
-                  kind: 'block',
-                  pageName: this.inspectedPage,
-                  blockUuid: b.uuid,
-                  label: b.content.split('\n')[0].slice(0, 60),
-                });
-              }
-            }
-            const created = await store.addSlide(activeDeck.id, s.title, parts, s.notes, s.layout);
-            if (!firstCreatedId && created) firstCreatedId = created.id;
+          if (created) {
+            this.selectedSlideId = created.id;
+            this.selectedSubSlideIndex = 0;
+            this.scrollActiveSlideIntoView = true;
           }
-          if (firstCreatedId) this.selectedSlideId = firstCreatedId;
-        }
-        await this.render();
-      } else if (action === 'quick-add-block' && activeDeck && btn.dataset.uuid) {
-        const block = this.inspectedBlocks.find((b) => b.uuid === btn.dataset.uuid);
-        if (!block) return;
-        const part: Omit<DeckContentPart, 'id'> = {
-          kind: 'block',
-          pageName: block.pageName,
-          blockUuid: block.uuid,
-          label: block.preview,
-        };
-        if (activeSlide) {
-          await store.addPartsToSlide(activeDeck.id, activeSlide.id, [part]);
-        } else {
-          const title = block.preview.replace(/^#+\s*/, '') || block.pageName;
-          const created = await store.addSlide(activeDeck.id, title, [part]);
-          if (created) this.selectedSlideId = created.id;
-        }
-        await this.render();
-      } else if (action === 'new-slide-from-checked' && activeDeck) {
-        const parts = this.getSelectedPartsFromOutline();
-        if (parts.length === 0) return;
-        const firstTitle = parts[0].label.replace(/^#+\s*/, '') || this.inspectedPage || 'New Slide';
-        const created = await store.addSlide(activeDeck.id, firstTitle, parts);
-        if (created) this.selectedSlideId = created.id;
-        this.checkedBlockUuids.clear();
-        await this.render();
-      } else if (action === 'append-checked' && activeDeck && activeSlide) {
-        const parts = this.getSelectedPartsFromOutline();
-        if (parts.length === 0) return;
-        await store.addPartsToSlide(activeDeck.id, activeSlide.id, parts);
-        this.checkedBlockUuids.clear();
-        await this.render();
-      } else if (action === 'edit-custom-part' && btn.dataset.partId) {
-        this.editingPartId = btn.dataset.partId;
-        await this.render();
-      } else if (action === 'cancel-edit-part') {
-        this.editingPartId = null;
-        await this.render();
-      } else if (action === 'add-custom-part' && activeDeck && activeSlide) {
-        const input = root.querySelector<HTMLTextAreaElement>('#lsp-custom-md');
-        const val = input?.value.trim();
-        if (!val) return;
-        if (this.editingPartId) {
-          await store.updatePartInSlide(activeDeck.id, activeSlide.id, this.editingPartId, val);
           this.editingPartId = null;
-        } else {
-          await store.addPartsToSlide(activeDeck.id, activeSlide.id, [
-            { kind: 'custom', label: val.split('\n')[0].slice(0, 60), customMarkdown: val },
+          await this.render();
+        } else if (action === 'select-slide' && btn.dataset.slideId) {
+          this.selectedSlideId = btn.dataset.slideId;
+          this.selectedSubSlideIndex = Number(btn.dataset.subIndex ?? 0) || 0;
+          this.editingPartId = null;
+          await this.render();
+        } else if (action === 'unpack-slide' && activeDeck && btn.dataset.slideId) {
+          e.stopPropagation();
+          const targetEntry = activeDeck.slides.find((s) => s.id === btn.dataset.slideId);
+          if (!targetEntry) return;
+          const targetSubIdx = Number(btn.dataset.subIndex ?? 0) || 0;
+          const resolvedSlides = await svc.resolveDeckSlideEntry(targetEntry);
+          if (resolvedSlides.length <= 1 && targetEntry.parts.every((p) => p.kind !== 'page')) {
+            return;
+          }
+          const replacements = resolvedSlides.map((s) => ({
+            title: s.title,
+            parts: slideBlocksToDeckParts(s.bodyBlocks, s.sourcePage),
+            notes: s.notes,
+            layout: s.layout,
+          }));
+          const created = await store.replaceSlideWithSlides(
+            activeDeck.id,
+            targetEntry.id,
+            replacements
+          );
+          if (created.length > 0) {
+            this.selectedSlideId =
+              created[Math.min(targetSubIdx, created.length - 1)]?.id ?? created[0].id;
+            this.selectedSubSlideIndex = 0;
+            this.editingPartId = null;
+            logseq.UI.showMsg(`Unpacked into ${created.length} editable slides.`, 'success');
+          }
+          await this.render();
+        } else if (action === 'delete-slide' && activeDeck && btn.dataset.slideId) {
+          e.stopPropagation();
+          await store.removeSlide(activeDeck.id, btn.dataset.slideId);
+          if (this.selectedSlideId === btn.dataset.slideId) {
+            this.selectedSlideId = activeDeck.slides[0]?.id ?? null;
+            this.selectedSubSlideIndex = 0;
+          }
+          await this.render();
+        } else if (action === 'move-slide-up' && activeDeck) {
+          e.stopPropagation();
+          const idx = Number(btn.dataset.index);
+          await store.moveSlide(activeDeck.id, idx, idx - 1);
+          await this.render();
+        } else if (action === 'move-slide-down' && activeDeck) {
+          e.stopPropagation();
+          const idx = Number(btn.dataset.index);
+          await store.moveSlide(activeDeck.id, idx, idx + 1);
+          await this.render();
+        } else if (action === 'show-more-pages') {
+          const filtered = this.getFilteredPages();
+          this.pageRenderLimit = Math.min(filtered.length, this.pageRenderLimit + PAGE_BATCH_SIZE);
+          if (pagesListEl) {
+            const prevScroll = pagesListEl.scrollTop;
+            pagesListEl.innerHTML = this.renderPagesListHtml(filtered);
+            pagesListEl.scrollTop = prevScroll;
+          }
+        } else if (action === 'refresh-pages') {
+          this.allPages = await svc.listPages();
+          if (this.inspectedPage) {
+            await this.inspectPage(this.inspectedPage, false);
+          }
+          await this.render();
+        } else if (action === 'inspect-page' && btn.dataset.page) {
+          await this.inspectPage(btn.dataset.page);
+        } else if (action === 'inspect-current-page') {
+          const cur = await svc.getCurrentPageName();
+          if (cur) {
+            this.allPages = await svc.listPages();
+            await this.inspectPage(cur);
+          } else {
+            logseq.UI.showMsg('No active page in Logseq.', 'warning');
+          }
+        } else if (action === 'add-whole-page' && activeDeck && this.inspectedPage) {
+          const targetPage = this.inspectedPage;
+          const created = await store.addSlide(activeDeck.id, targetPage, [
+            { kind: 'page', pageName: targetPage, label: targetPage },
           ]);
+          if (created) {
+            this.selectedSlideId = created.id;
+            this.selectedSubSlideIndex = 0;
+            this.editingPartId = null;
+            this.scrollActiveSlideIntoView = true;
+          }
+          await this.render();
+        } else if (action === 'quick-add-block' && activeDeck && btn.dataset.uuid) {
+          const block = this.inspectedBlocks.find((b) => b.uuid === btn.dataset.uuid);
+          if (!block) return;
+          const part: Omit<DeckContentPart, 'id'> = {
+            kind: 'block',
+            pageName: block.pageName,
+            blockUuid: block.uuid,
+            label: block.preview,
+          };
+          if (activeSlide) {
+            await store.addPartsToSlide(activeDeck.id, activeSlide.id, [part]);
+          } else {
+            const title = block.preview.replace(/^#+\s*/, '') || block.pageName;
+            const created = await store.addSlide(activeDeck.id, title, [part]);
+            if (created) {
+              this.selectedSlideId = created.id;
+              this.selectedSubSlideIndex = 0;
+              this.scrollActiveSlideIntoView = true;
+            }
+          }
+          await this.render();
+        } else if (action === 'new-slide-from-checked' && activeDeck) {
+          const parts = this.getSelectedPartsFromOutline();
+          if (parts.length === 0) return;
+          const firstTitle =
+            parts[0].label.replace(/^#+\s*/, '') || this.inspectedPage || 'New Slide';
+          const created = await store.addSlide(activeDeck.id, firstTitle, parts);
+          if (created) {
+            this.selectedSlideId = created.id;
+            this.selectedSubSlideIndex = 0;
+            this.scrollActiveSlideIntoView = true;
+          }
+          this.checkedBlockUuids.clear();
+          await this.render();
+        } else if (action === 'append-checked' && activeDeck && activeSlide) {
+          const parts = this.getSelectedPartsFromOutline();
+          if (parts.length === 0) return;
+          await store.addPartsToSlide(activeDeck.id, activeSlide.id, parts);
+          this.checkedBlockUuids.clear();
+          await this.render();
+        } else if (action === 'edit-custom-part' && btn.dataset.partId) {
+          this.editingPartId = btn.dataset.partId;
+          await this.render();
+        } else if (action === 'cancel-edit-part') {
+          this.editingPartId = null;
+          await this.render();
+        } else if (action === 'add-custom-part' && activeDeck && activeSlide) {
+          const input = root.querySelector<HTMLTextAreaElement>('#lsp-custom-md');
+          const val = input?.value.trim();
+          if (!val) return;
+          if (this.editingPartId) {
+            await store.updatePartInSlide(activeDeck.id, activeSlide.id, this.editingPartId, val);
+            this.editingPartId = null;
+          } else {
+            await store.addPartsToSlide(activeDeck.id, activeSlide.id, [
+              { kind: 'custom', label: val.split('\n')[0].slice(0, 60), customMarkdown: val },
+            ]);
+          }
+          await this.render();
+        } else if (action === 'remove-part' && activeDeck && activeSlide && btn.dataset.partId) {
+          if (this.editingPartId === btn.dataset.partId) this.editingPartId = null;
+          await store.removePartFromSlide(activeDeck.id, activeSlide.id, btn.dataset.partId);
+          await this.render();
+        } else if (action === 'move-part-up' && activeDeck && activeSlide) {
+          const idx = Number(btn.dataset.index);
+          await store.movePartInSlide(activeDeck.id, activeSlide.id, idx, idx - 1);
+          await this.render();
+        } else if (action === 'move-part-down' && activeDeck && activeSlide) {
+          const idx = Number(btn.dataset.index);
+          await store.movePartInSlide(activeDeck.id, activeSlide.id, idx, idx + 1);
+          await this.render();
+        } else if (action === 'present-deck' && activeDeck) {
+          await this.launchPlayer(activeDeck, allExpandedSlides, assetUrlMap, 0);
+        } else if (action === 'present-from-here' && activeDeck && activeSlide) {
+          await this.launchPlayer(activeDeck, allExpandedSlides, assetUrlMap, activeGlobalIndex);
+        } else if (action === 'export-html' && activeDeck) {
+          await exportDeckToHtml(
+            activeDeck.title,
+            allExpandedSlides,
+            activeDeck.theme,
+            this.graphPath,
+            {
+              logseqMode: this.logseqMode,
+              aspectRatio: activeDeck.aspectRatio,
+              assetUrlMap,
+            }
+          );
+        } else if (action === 'export-pdf' && activeDeck) {
+          await printDeckToPdf(
+            activeDeck.title,
+            allExpandedSlides,
+            activeDeck.theme,
+            this.graphPath,
+            {
+              logseqMode: this.logseqMode,
+              aspectRatio: activeDeck.aspectRatio,
+              assetUrlMap,
+            }
+          );
         }
-        await this.render();
-      } else if (action === 'remove-part' && activeDeck && activeSlide && btn.dataset.partId) {
-        if (this.editingPartId === btn.dataset.partId) this.editingPartId = null;
-        await store.removePartFromSlide(activeDeck.id, activeSlide.id, btn.dataset.partId);
-        await this.render();
-      } else if (action === 'move-part-up' && activeDeck && activeSlide) {
-        const idx = Number(btn.dataset.index);
-        await store.movePartInSlide(activeDeck.id, activeSlide.id, idx, idx - 1);
-        await this.render();
-      } else if (action === 'move-part-down' && activeDeck && activeSlide) {
-        const idx = Number(btn.dataset.index);
-        await store.movePartInSlide(activeDeck.id, activeSlide.id, idx, idx + 1);
-        await this.render();
-      } else if (action === 'present-deck' && activeDeck) {
-        await this.launchPlayer(activeDeck, 0);
-      } else if (action === 'present-from-here' && activeDeck && activeSlide) {
-        const idx = Math.max(
-          0,
-          activeDeck.slides.findIndex((s) => s.id === activeSlide.id)
-        );
-        await this.launchPlayer(activeDeck, idx);
-      } else if (action === 'export-html' && activeDeck) {
-        const slides = await svc.fetchDeckSlides(activeDeck);
-        await exportDeckToHtml(activeDeck.title, slides, activeDeck.theme, this.graphPath, {
-          logseqMode: this.logseqMode,
-          aspectRatio: activeDeck.aspectRatio,
-        });
-      } else if (action === 'export-pdf' && activeDeck) {
-        const slides = await svc.fetchDeckSlides(activeDeck);
-        await printDeckToPdf(activeDeck.title, slides, activeDeck.theme, this.graphPath, {
-          logseqMode: this.logseqMode,
-          aspectRatio: activeDeck.aspectRatio,
-        });
-      }
       } catch (err) {
         console.error('[Presentation] Studio action error:', err);
         logseq.UI.showMsg('Action failed. Check console for details.', 'error');
@@ -975,19 +1203,23 @@ export class PresentationStudio {
     });
   }
 
-  private async launchPlayer(deck: PresentationDeck, entryIndex: number): Promise<void> {
-    const { slides, slideStartIndices } = await LogseqService.getInstance().fetchDeckSlidesWithOffsets(deck);
+  private async launchPlayer(
+    deck: PresentationDeck,
+    slides: SlideNode[],
+    assetUrlMap: ReadonlyMap<string, string>,
+    startIndex: number
+  ): Promise<void> {
     if (slides.length === 0) {
       logseq.UI.showMsg('Add at least one slide to present.', 'warning');
       return;
     }
-    const startIndex = slideStartIndices[entryIndex] ?? 0;
     await PresentationPlayer.getInstance().open({
       title: deck.title,
       slides,
       theme: deck.theme,
       aspectRatio: deck.aspectRatio,
       graphPath: this.graphPath,
+      assetUrlMap,
       startIndex,
       presentationMode: true,
       onClose: (reason) => {

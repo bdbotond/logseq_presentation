@@ -1,0 +1,17 @@
+- # Presentation Studio & Filtering
+  slide-layout:: cover
+  - Compose multi-page decks, live-sync pages, and filter noise
+- # Composing Decks in Studio
+  - Click `+ Whole Page` to add a live-synced page: edits in Logseq update the deck automatically
+  - Every expanded sub-slide appears in the left **Slides** list with its `[[Page]]` badge and image thumbnails
+  - Click `Unpack` anytime to convert a live page into independent, reorderable slides
+  - Click **Save to Graph** to store your deck under `Presentations/<Title>` with `[[Page]]` backlinks
+- # Clean Slides with Tag & Macro Filtering
+  - This line has #reference and #card tags that are stripped by default in Plugin Settings
+  - Internal presenter reminder #skip
+    - Child blocks under `#skip` or `#no-slide` are completely excluded from slides
+  - Need to hide *all* `#tags` during a talk? Toggle **Hide #tags** right in the Studio or Player toolbar!
+- # Exporting & Sharing
+  - **HTML Export**: Self-contained interactive deck with keyboard navigation, theme styling, pre-rendered Mermaid SVGs, and Base64-inlined local images
+  - **PDF Export**: Landscape print-optimized output ready to save or share
+  - **JSON Backup**: Export and import `.deck.json` files anytime

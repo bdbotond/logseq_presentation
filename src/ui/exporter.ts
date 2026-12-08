@@ -1,4 +1,6 @@
 import type { AspectRatio, SlideNode, ThemeId } from '../types';
+import { LogseqService } from '../services/logseqService';
+import { getSlideFilterConfig } from '../services/settings';
 import { escapeHtml, hydrateMermaidDiagrams, renderSlideHtml } from './renderer';
 import {
   getAspectRatioClass,
@@ -18,29 +20,179 @@ export function sanitizeExportKatexCss(css: string): string {
     .replace(/url\(\s*(['"]?)file:\/\/[^)]+\)/gi, 'none');
 }
 
+export function inferImageMimeType(url: string): string {
+  const clean = url.split(/[?#]/)[0].toLowerCase();
+  if (clean.endsWith('.svg')) return 'image/svg+xml';
+  if (clean.endsWith('.jpg') || clean.endsWith('.jpeg')) return 'image/jpeg';
+  if (clean.endsWith('.gif')) return 'image/gif';
+  if (clean.endsWith('.webp')) return 'image/webp';
+  if (clean.endsWith('.avif')) return 'image/avif';
+  if (clean.endsWith('.bmp')) return 'image/bmp';
+  if (clean.endsWith('.ico')) return 'image/x-icon';
+  return 'image/png';
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') resolve(reader.result);
+      else reject(new Error('Empty FileReader result'));
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('FileReader error'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function loadImageViaCanvasDataUrl(url: string, mime: string): Promise<string | null> {
+  if (typeof Image === 'undefined' || typeof document === 'undefined') {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    const img = new Image();
+    let settled = false;
+    const finish = (val: string | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve(val);
+    };
+    const timer = window.setTimeout(() => finish(null), 2500);
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || img.width;
+        const h = img.naturalHeight || img.height;
+        if (!w || !h) {
+          finish(null);
+          return;
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          finish(null);
+          return;
+        }
+        ctx.drawImage(img, 0, 0);
+        const outMime = mime === 'image/svg+xml' || mime === 'image/gif' ? 'image/png' : mime;
+        finish(canvas.toDataURL(outMime));
+      } catch {
+        finish(null);
+      }
+    };
+    img.onerror = () => finish(null);
+    img.src = url;
+  });
+}
+
+async function fetchLocalUrlAsDataUrl(url: string): Promise<string | null> {
+  const mime = inferImageMimeType(url);
+  if (typeof fetch === 'function') {
+    try {
+      const resp = await fetch(url);
+      if (resp.ok || resp.status === 0) {
+        const rawBlob = await resp.blob();
+        if (rawBlob && rawBlob.size > 0) {
+          const typedBlob =
+            rawBlob.type && rawBlob.type.startsWith('image/')
+              ? rawBlob
+              : new Blob([rawBlob], { type: mime });
+          return await blobToDataUrl(typedBlob);
+        }
+      }
+    } catch {
+      // Fall back to Image + canvas below
+    }
+  }
+  return loadImageViaCanvasDataUrl(url, mime);
+}
+
+export async function inlineLocalImagesInHtml(
+  markup: string,
+  forPrint = false
+): Promise<string> {
+  if (typeof document === 'undefined' || !markup.includes('<img')) return markup;
+
+  const tpl = document.createElement('template');
+  tpl.innerHTML = markup;
+  const imgs = Array.from(tpl.content.querySelectorAll('img'));
+  if (imgs.length === 0) return markup;
+
+  const cache = new Map<string, Promise<string | null>>();
+  const resolveOnce = (candidate: string): Promise<string | null> => {
+    let p = cache.get(candidate);
+    if (!p) {
+      p = fetchLocalUrlAsDataUrl(candidate);
+      cache.set(candidate, p);
+    }
+    return p;
+  };
+
+  await Promise.all(
+    imgs.map(async (img) => {
+      const src = img.getAttribute('src')?.trim() || '';
+      const fallback = img.getAttribute('data-fallback-src')?.trim() || '';
+      img.removeAttribute('data-fallback-src');
+
+      if (!src || /^data:/i.test(src) || /^https?:/i.test(src)) {
+        return;
+      }
+
+      const candidates = [src, fallback].filter(Boolean);
+      for (const candidate of candidates) {
+        const dataUrl = await resolveOnce(candidate);
+        if (dataUrl) {
+          img.setAttribute('src', dataUrl);
+          return;
+        }
+      }
+
+      // If inlining failed on standalone HTML export, prefer non-assets:// URL if available
+      if (!forPrint && /^assets:/i.test(src) && fallback) {
+        img.setAttribute('src', fallback);
+      }
+    })
+  );
+
+  return tpl.innerHTML;
+}
+
 async function renderSlidesWithMermaid(
   title: string,
   slides: SlideNode[],
   polarity: 'light' | 'dark',
   ratioClass: string,
-  graphPath?: string
+  graphPath?: string,
+  assetUrlMap?: ReadonlyMap<string, string>,
+  forPrint = false,
+  hideAllTags = false
 ): Promise<string> {
   const rawMarkup = slides
     .map(
       (s, i) => `
       <section class="lsp-export-slide ${i === 0 ? 'active' : ''}" data-index="${i}">
         <div class="lsp-slide-frame ${ratioClass}">
-          ${renderSlideHtml(s, graphPath, { deckTitle: title, slideIndex: i, slideTotal: slides.length })}
+          ${renderSlideHtml(s, graphPath, {
+            deckTitle: title,
+            slideIndex: i,
+            slideTotal: slides.length,
+            assetUrlMap,
+            hideAllTags,
+          })}
         </div>
       </section>`
     )
     .join('\n');
 
-  if (!rawMarkup.includes('class="mermaid')) return rawMarkup;
+  const inlinedMarkup = await inlineLocalImagesInHtml(rawMarkup, forPrint);
+
+  if (!inlinedMarkup.includes('class="mermaid')) return inlinedMarkup;
 
   const offscreen = document.createElement('div');
   offscreen.style.cssText = 'position:fixed;left:-99999px;top:0;width:1120px;visibility:hidden;';
-  offscreen.innerHTML = rawMarkup;
+  offscreen.innerHTML = inlinedMarkup;
   document.body.appendChild(offscreen);
   try {
     await hydrateMermaidDiagrams(offscreen, polarity);
@@ -50,19 +202,39 @@ async function renderSlidesWithMermaid(
   }
 }
 
+export interface ExportDeckOptions {
+  logseqMode?: 'light' | 'dark';
+  aspectRatio?: AspectRatio;
+  assetUrlMap?: ReadonlyMap<string, string>;
+  hideAllTags?: boolean;
+}
+
 async function buildStandaloneDocument(
   title: string,
   slides: SlideNode[],
   theme: ThemeId,
   graphPath?: string,
   forPrint = false,
-  options?: { logseqMode?: 'light' | 'dark'; aspectRatio?: AspectRatio }
+  options?: ExportDeckOptions
 ): Promise<string> {
   const logseqMode = options?.logseqMode ?? 'dark';
   const polarity = getThemePolarity(theme, logseqMode);
   const themeClasses = getThemeClasses(theme, logseqMode);
   const ratioClass = getAspectRatioClass(options?.aspectRatio);
-  const slidesMarkup = await renderSlidesWithMermaid(title, slides, polarity, ratioClass, graphPath);
+  const hideAllTags = options?.hideAllTags ?? getSlideFilterConfig().hideAllTags;
+  const assetUrlMap =
+    options?.assetUrlMap ??
+    (await LogseqService.getInstance().resolveAssetUrlMap(slides, graphPath));
+  const slidesMarkup = await renderSlidesWithMermaid(
+    title,
+    slides,
+    polarity,
+    ratioClass,
+    graphPath,
+    assetUrlMap,
+    forPrint,
+    hideAllTags
+  );
 
   const logseqVarsCss =
     theme === 'logseq'
@@ -80,8 +252,21 @@ async function buildStandaloneDocument(
   const interactiveScript = forPrint
     ? `<script>
         window.addEventListener('load', () => {
-          const ready = document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve();
-          Promise.race([ready, new Promise((r) => setTimeout(r, 800))]).then(() => {
+          const fontsReady = document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve();
+          const imgsReady = Promise.all(
+            Array.from(document.images || []).map((img) =>
+              img.complete
+                ? Promise.resolve()
+                : new Promise((res) => {
+                    img.addEventListener('load', res, { once: true });
+                    img.addEventListener('error', res, { once: true });
+                  })
+            )
+          );
+          Promise.race([
+            Promise.all([fontsReady, imgsReady]),
+            new Promise((r) => setTimeout(r, 2500)),
+          ]).then(() => {
             setTimeout(() => window.print(), 150);
           });
         });
@@ -217,7 +402,7 @@ export async function exportDeckToHtml(
   slides: SlideNode[],
   theme: ThemeId,
   graphPath?: string,
-  options?: { logseqMode?: 'light' | 'dark'; aspectRatio?: AspectRatio }
+  options?: ExportDeckOptions
 ): Promise<void> {
   const html = await buildStandaloneDocument(title, slides, theme, graphPath, false, options);
   const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
@@ -241,7 +426,7 @@ export async function printDeckToPdf(
   slides: SlideNode[],
   theme: ThemeId,
   graphPath?: string,
-  options?: { logseqMode?: 'light' | 'dark'; aspectRatio?: AspectRatio }
+  options?: ExportDeckOptions
 ): Promise<void> {
   const html = await buildStandaloneDocument(title, slides, theme, graphPath, true, options);
   const iframe = document.createElement('iframe');

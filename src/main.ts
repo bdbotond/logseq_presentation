@@ -1,6 +1,7 @@
 import '@logseq/libs';
 import hostCss from './styles/host.css?inline';
 import { LogseqService } from './services/logseqService';
+import { clearHideAllTagsOverride, PLUGIN_SETTINGS_SCHEMA } from './services/settings';
 import { ICONS } from './ui/icons';
 import type { PresentationPlayer } from './ui/player';
 import type { PresentationStudio } from './ui/studio';
@@ -102,6 +103,8 @@ function mountPageTitleButton(): void {
 async function main(): Promise<void> {
   console.log('[Presentation] Plugin loading...');
 
+  logseq.useSettingsSchema(PLUGIN_SETTINGS_SCHEMA);
+
   // Inject host-only styles into Logseq host DOM (plugin UI styles load lazily)
   logseq.provideStyle(hostCss);
 
@@ -185,6 +188,16 @@ async function main(): Promise<void> {
       sidebarMountTimer = null;
       mountLeftSidebarNav();
     }, 150);
+  });
+
+  logseq.onSettingsChanged(() => {
+    clearHideAllTagsOverride();
+    if (studioInstance?.isStudioOpen()) {
+      studioInstance.refreshFromSettings();
+    }
+    if (playerInstance?.isOpen()) {
+      playerInstance.refreshFromSettings();
+    }
   });
 
   logseq.beforeunload(async () => {

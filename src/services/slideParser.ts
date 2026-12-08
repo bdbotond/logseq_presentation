@@ -10,12 +10,195 @@ import type {
   ThemeId,
 } from '../types';
 import { isValidAspectRatio, isValidTheme } from '../ui/themes';
+import { normalizeTagName, type SlideFilterConfig } from './settings';
 
 const PROP_LINE_RE = /^([a-zA-Z0-9_-]+)::(?:\s+(.*)|\s*)$/;
 const SLIDE_TAG_RE = /(?:^|\s)#slide\b|\[\[slide\]\]/i;
 const DIVIDER_RE = /^(?:---+|\*\*\*+)$/;
 const H1_RE = /^#\s+(.+)$/;
-export const IMAGE_MD_RE = /^!\[([^\]]*)\]\(((?:[^()\n]|\([^()\n]*\))+)\)/;
+export const IMAGE_MD_RE = /^!\[((?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]\(((?:[^()\n]|\([^()\n]*\))+)\)/;
+
+export type MediaKind = 'image' | 'video' | 'audio' | 'pdf';
+
+const VIDEO_EXT_RE = /\.(?:mp4|webm|ogv|mov|m4v)(?:[?#].*)?$/i;
+const AUDIO_EXT_RE = /\.(?:mp3|wav|ogg|oga|flac|aac|m4a|opus)(?:[?#].*)?$/i;
+const PDF_EXT_RE = /\.pdf(?:[?#].*)?$/i;
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|avif|svg|bmp|ico|tiff?)(?:[?#].*)?$/i;
+
+export function classifyAssetKind(
+  url: string,
+  defaultKind: MediaKind | null = 'image'
+): MediaKind | null {
+  const clean = url.trim().replace(/^<|>$/g, '').trim();
+  if (!clean) return null;
+  if (/^data:image\//i.test(clean)) return 'image';
+  if (/^data:video\//i.test(clean)) return 'video';
+  if (/^data:audio\//i.test(clean)) return 'audio';
+  if (/^data:application\/pdf/i.test(clean)) return 'pdf';
+  if (VIDEO_EXT_RE.test(clean)) return 'video';
+  if (AUDIO_EXT_RE.test(clean)) return 'audio';
+  if (PDF_EXT_RE.test(clean)) return 'pdf';
+  if (IMAGE_EXT_RE.test(clean)) return 'image';
+  return defaultKind;
+}
+
+export function parseMarkdownMediaTarget(rawTarget: string): { url: string; title?: string } {
+  const trimmed = rawTarget.trim();
+  const angleMatch = trimmed.match(
+    /^<([^>\n]+)>(?:\s+(?:"([^"\n]*)"|'([^'\n]*)'|\(([^)\n]*)\)))?$/
+  );
+  if (angleMatch) {
+    return {
+      url: angleMatch[1].trim(),
+      title: angleMatch[2] ?? angleMatch[3] ?? angleMatch[4],
+    };
+  }
+  const titledMatch = trimmed.match(/^([\s\S]+?)\s+(?:"([^"\n]*)"|'([^'\n]*)')$/);
+  if (titledMatch) {
+    return {
+      url: titledMatch[1].trim(),
+      title: titledMatch[2] ?? titledMatch[3],
+    };
+  }
+  return { url: trimmed };
+}
+
+export function parseWikilinkMediaTarget(rawInner: string): {
+  rawPath: string;
+  label?: string;
+  widthPx?: number;
+} {
+  const parts = rawInner.split('|');
+  const first = (parts[0] ?? '').trim().replace(/^file:(?!\/\/)/i, '');
+  const rest = parts.slice(1).join('|').trim();
+  const sizeMatch = rest.match(/^(\d+)(?:x\d+)?$/);
+  return {
+    rawPath: first,
+    label: sizeMatch ? undefined : rest || undefined,
+    widthPx: sizeMatch ? Number(sizeMatch[1]) : undefined,
+  };
+}
+
+function stripProtectedCodeForScan(text: string): string {
+  let out = '';
+  let inFence = false;
+  for (const line of text.split(/\r?\n/)) {
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (!inFence) out += `${line}\n`;
+  }
+  return out.replace(/(`+)(?!`)(?:(?!\1)[^\n])+?(?<!`)\1(?!`)/g, ' ');
+}
+
+export interface ExtractedMediaRef {
+  rawPath: string;
+  kind: MediaKind;
+  isWikilink?: boolean;
+  label?: string;
+}
+
+export function extractMediaReferencesFromText(text: string): ExtractedMediaRef[] {
+  const clean = stripProtectedCodeForScan(text);
+  const refs: ExtractedMediaRef[] = [];
+
+  // 1. Markdown ![alt](target)
+  const mdRe = /!\[((?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]\(((?:[^()\n]|\([^()\n]*\))+)\)/g;
+  for (const m of clean.matchAll(mdRe)) {
+    const { url } = parseMarkdownMediaTarget(m[2]);
+    const kind = classifyAssetKind(url, 'image');
+    if (url && kind) {
+      refs.push({ rawPath: url, kind, label: m[1]?.trim() || undefined });
+    }
+  }
+
+  // 2. Wikilink ![[target]] or ![[target|size/caption]]
+  const wikiRe = /!\[\[([^\]]+)\]\]/g;
+  for (const m of clean.matchAll(wikiRe)) {
+    const { rawPath, label } = parseWikilinkMediaTarget(m[1]);
+    const kind = classifyAssetKind(rawPath, 'image');
+    if (rawPath && kind) {
+      refs.push({ rawPath, kind, isWikilink: true, label });
+    }
+  }
+
+  // 3. Org / bracket file link [[../assets/foo.png]] or [[file:../assets/foo.pdf]]
+  const orgRe = /(?<!!)\[\[([^\]]+)\]\]/g;
+  for (const m of clean.matchAll(orgRe)) {
+    const rawInner = m[1].trim();
+    const hasFileScheme = /^file:(?!\/\/)/i.test(rawInner);
+    const { rawPath, label } = parseWikilinkMediaTarget(rawInner);
+    const kind = classifyAssetKind(rawPath, null);
+    if (rawPath && kind && (hasFileScheme || /[\\/]/.test(rawPath) || /^assets\b/i.test(rawPath))) {
+      refs.push({ rawPath, kind, isWikilink: false, label });
+    }
+  }
+
+  // 4. Raw HTML <img src="...">
+  const htmlImgRe = /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>"']+))[^>]*>/gi;
+  for (const m of clean.matchAll(htmlImgRe)) {
+    const url = (m[1] ?? m[2] ?? m[3] ?? '').trim();
+    const kind = classifyAssetKind(url, 'image');
+    if (url && kind) {
+      refs.push({ rawPath: url, kind });
+    }
+  }
+
+  // 5. Logseq {{video ...}}, {{youtube ...}}, {{pdf ...}}
+  const macroRe = /\{\{(video|youtube|pdf)\s+([^}]+)\}\}/gi;
+  for (const m of clean.matchAll(macroRe)) {
+    const tag = m[1].toLowerCase();
+    const url = m[2].trim();
+    if (!url) continue;
+    refs.push({
+      rawPath: url,
+      kind: tag === 'pdf' ? 'pdf' : 'video',
+    });
+  }
+
+  return refs;
+}
+
+export function isStandaloneImageLine(line: string): boolean {
+  const t = line.trim();
+  if (!t) return false;
+  const mdMatch = t.match(
+    /^!\[((?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]\(((?:[^()\n]|\([^()\n]*\))+)\)(?:\{[^}\n]+\})?$/
+  );
+  if (mdMatch) {
+    const { url } = parseMarkdownMediaTarget(mdMatch[2]);
+    return classifyAssetKind(url, 'image') === 'image';
+  }
+  const wikiMatch = t.match(/^!\[\[([^\]]+)\]\]$/);
+  if (wikiMatch) {
+    const { rawPath } = parseWikilinkMediaTarget(wikiMatch[1]);
+    return classifyAssetKind(rawPath, 'image') === 'image';
+  }
+  const orgMatch = t.match(/^\[\[([^\]]+)\]\]$/);
+  if (orgMatch) {
+    const rawInner = orgMatch[1].trim();
+    const hasFileScheme = /^file:(?!\/\/)/i.test(rawInner);
+    const { rawPath } = parseWikilinkMediaTarget(rawInner);
+    return (
+      classifyAssetKind(rawPath, null) === 'image' &&
+      (hasFileScheme || /[\\/]/.test(rawPath) || /^assets\b/i.test(rawPath))
+    );
+  }
+  if (/^<img\b[^>]*>$/i.test(t)) return true;
+  return false;
+}
+
+export function countStandaloneImageBlockItems(content: string): number {
+  const trimmed = content.trim();
+  if (!trimmed) return 0;
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return 0;
+  return lines.every(isStandaloneImageLine) ? lines.length : 0;
+}
 
 function mapOutsideFences(text: string, fn: (line: string) => string): string {
   let inFence = false;
@@ -50,12 +233,25 @@ export function stripBlockProperties(content: string): {
   const properties: Record<string, string> = {};
   const kept: string[] = [];
   let inFence = false;
+  let inLogbook = false;
 
   for (const line of content.split(/\r?\n/)) {
     if (/^\s*```/.test(line)) {
       inFence = !inFence;
-      kept.push(line);
+      if (!inLogbook) kept.push(line);
       continue;
+    }
+    if (!inFence) {
+      if (!inLogbook && /^\s*:LOGBOOK:\s*$/i.test(line)) {
+        inLogbook = true;
+        continue;
+      }
+      if (inLogbook) {
+        if (/^\s*:END:\s*$/i.test(line)) {
+          inLogbook = false;
+        }
+        continue;
+      }
     }
     const match = !inFence ? line.match(PROP_LINE_RE) : null;
     if (match) {
@@ -111,36 +307,85 @@ function getSlideNotesProp(
 
 export const DEFAULT_SLIDE_BUDGET = 14;
 
+function computeImageGridWeight(count: number): number {
+  if (count <= 0) return 0;
+  let total = 0;
+  let remaining = count;
+  while (remaining > 0) {
+    const inRow = Math.min(3, remaining);
+    total += 5.5 + (inRow - 1) * 1.5;
+    remaining -= inRow;
+  }
+  return total;
+}
+
 export function estimateBlockWeight(block: SlideBlockItem, depth = 0): number {
   const text = block.content.trim();
   let weight = 0;
 
   if (text) {
+    const standaloneImages = countStandaloneImageBlockItems(text);
     if (/^```/.test(text)) {
       const lines = text.split('\n').length;
       weight += Math.min(12, lines * 0.85 + 2);
     } else if (/^\|.+\|\s*\n\s*\|[-:| ]+\|/.test(text)) {
       const rows = text.split('\n').filter((l) => l.trim().startsWith('|')).length;
       weight += Math.min(12, rows * 1.1 + 1.5);
-    } else if (IMAGE_MD_RE.test(text) || /^\{\{(?:video|youtube)\s+/i.test(text)) {
+    } else if (standaloneImages > 0) {
+      weight += computeImageGridWeight(standaloneImages);
+    } else if (/^\{\{(?:video|youtube|pdf)\s+/i.test(text)) {
       weight += 6.5;
     } else if (/^\$\$[\s\S]+\$\$$/.test(text)) {
       weight += 3.0;
     } else if (/^#{2,6}\s+/.test(text)) {
       weight += 1.6;
     } else {
-      const lines = text
+      const mediaRefs = extractMediaReferencesFromText(text);
+      const nonImageText = text
         .split('\n')
-        .reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / 78)), 0);
-      weight += lines * 1.0 + (depth === 0 ? 0.5 : 0.35);
+        .filter((l) => !isStandaloneImageLine(l))
+        .join('\n');
+      if (nonImageText.trim()) {
+        const lines = nonImageText
+          .split('\n')
+          .reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / 78)), 0);
+        weight += lines * 1.0 + (depth === 0 ? 0.5 : 0.35);
+      }
+      if (mediaRefs.length > 0) {
+        const imgCount = mediaRefs.filter((r) => r.kind === 'image').length;
+        const otherMedia = mediaRefs.length - imgCount;
+        weight += computeImageGridWeight(imgCount) + otherMedia * 5.0;
+      }
     }
   }
 
-  for (const child of block.children) {
-    weight += estimateBlockWeight(child, depth + 1);
-  }
+  weight += estimateBlocksListWeight(block.children, depth + 1);
 
   return weight;
+}
+
+export function estimateBlocksListWeight(blocks: SlideBlockItem[], depth = 0): number {
+  let total = 0;
+  let consecutiveImages = 0;
+
+  const flushImages = () => {
+    if (consecutiveImages > 0) {
+      total += computeImageGridWeight(consecutiveImages);
+      consecutiveImages = 0;
+    }
+  };
+
+  for (const b of blocks) {
+    const standaloneImgs = b.children.length === 0 ? countStandaloneImageBlockItems(b.content) : 0;
+    if (standaloneImgs > 0) {
+      consecutiveImages += standaloneImgs;
+    } else {
+      flushImages();
+      total += estimateBlockWeight(b, depth);
+    }
+  }
+  flushImages();
+  return total;
 }
 
 function splitBodyBlocks(blocks: SlideBlockItem[], budget: number): SlideBlockItem[][] {
@@ -150,16 +395,39 @@ function splitBodyBlocks(blocks: SlideBlockItem[], budget: number): SlideBlockIt
   const chunks: SlideBlockItem[][] = [];
   let current: SlideBlockItem[] = [];
   let currentWeight = 0;
+  let consecutiveImagesInCurrent = 0;
 
   const flush = () => {
     if (current.length > 0) {
       chunks.push(current);
       current = [];
       currentWeight = 0;
+      consecutiveImagesInCurrent = 0;
     }
   };
 
   for (const block of blocks) {
+    const standaloneImgs =
+      block.children.length === 0 ? countStandaloneImageBlockItems(block.content) : 0;
+
+    if (standaloneImgs > 0) {
+      const prevGridWeight = computeImageGridWeight(consecutiveImagesInCurrent);
+      const nextGridWeight = computeImageGridWeight(consecutiveImagesInCurrent + standaloneImgs);
+      const delta = nextGridWeight - prevGridWeight;
+      if (current.length > 0 && currentWeight + delta > safeBudget) {
+        flush();
+        current.push(block);
+        consecutiveImagesInCurrent = standaloneImgs;
+        currentWeight = computeImageGridWeight(standaloneImgs);
+      } else {
+        current.push(block);
+        consecutiveImagesInCurrent += standaloneImgs;
+        currentWeight += delta;
+      }
+      continue;
+    }
+
+    consecutiveImagesInCurrent = 0;
     const w = estimateBlockWeight(block, 0);
 
     // If a single block overflows and has children, recursively split its children across slides
@@ -171,6 +439,8 @@ function splitBodyBlocks(blocks: SlideBlockItem[], budget: number): SlideBlockIt
       for (const childChunk of childChunks) {
         const piece: SlideBlockItem = {
           ...block,
+          // Mark split wrapper synthetic when broken into multiple slides so unpacking won't re-pull all children
+          uuid: childChunks.length > 1 ? undefined : block.uuid,
           children: childChunk,
         };
         const pieceWeight = estimateBlockWeight(piece, 0);
@@ -210,7 +480,7 @@ export function autoSplitLongSlides(
     }
 
     const effectiveBudget = slide.layout === 'two-column' ? Math.round(budget * 1.6) : budget;
-    const totalWeight = slide.bodyBlocks.reduce((sum, b) => sum + estimateBlockWeight(b, 0), 0);
+    const totalWeight = estimateBlocksListWeight(slide.bodyBlocks, 0);
     if (totalWeight <= effectiveBudget) {
       result.push(slide);
       continue;
@@ -252,10 +522,81 @@ export function hasSlideTag(
   return props.slide?.trim().toLowerCase() === 'true';
 }
 
-function cleanSlideTag(text: string): string {
+export function cleanSlideTag(text: string): string {
   return mapOutsideFences(text, (line) =>
     line.replace(/(?:^|\s)#slide\b/gi, '').replace(/\[\[slide\]\]/gi, '')
   ).trim();
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function stripRendererMacrosOutsideFences(text: string): string {
+  return mapOutsideFences(text, (line) => {
+    const inlineCodes: string[] = [];
+    let masked = line.replace(/(`+)(?!`)(?:(?!\1)[^\n])+?(?<!`)\1(?!`)/g, (m) => {
+      const idx = inlineCodes.length;
+      inlineCodes.push(m);
+      return `\u0000IC${idx}\u0000`;
+    });
+    masked = masked.replace(/\{\{renderer\b[^}]*\}\}/gi, '');
+    inlineCodes.forEach((code, idx) => {
+      masked = masked.replace(`\u0000IC${idx}\u0000`, () => code);
+    });
+    return masked.replace(/[ \t]{2,}/g, ' ').trimEnd();
+  }).trim();
+}
+
+export function hasMatchingTag(text: string, tagSet: ReadonlySet<string>): boolean {
+  if (tagSet.size === 0 || !text) return false;
+  return someLineOutsideFences(text, (line) => {
+    const cleanLine = line.replace(/(`+)(?!`)(?:(?!\1)[^\n])+?(?<!`)\1(?!`)/g, ' ');
+    for (const m of cleanLine.matchAll(/(?:^|\s)#\[\[([^\]]+)\]\]/g)) {
+      if (tagSet.has(normalizeTagName(m[1]))) return true;
+    }
+    for (const m of cleanLine.matchAll(/(?:^|\s)#([a-zA-Z0-9_/-]+)/g)) {
+      if (tagSet.has(m[1].toLowerCase())) return true;
+    }
+    return false;
+  });
+}
+
+export function stripSpecificTags(text: string, tagSet: ReadonlySet<string>): string {
+  if (tagSet.size === 0 || !text) return text;
+  const escaped = Array.from(tagSet).map(escapeRegExp).filter(Boolean);
+  if (escaped.length === 0) return text;
+
+  return mapOutsideFences(text, (line) => {
+    const inlineCodes: string[] = [];
+    let masked = line.replace(/(`+)(?!`)(?:(?!\1)[^\n])+?(?<!`)\1(?!`)/g, (m) => {
+      const idx = inlineCodes.length;
+      inlineCodes.push(m);
+      return `\u0000IC${idx}\u0000`;
+    });
+    masked = masked.replace(/(^|\s)#\[\[([^\]]+)\]\]/g, (full, pre: string, tag: string) =>
+      tagSet.has(normalizeTagName(tag)) ? pre : full
+    );
+    masked = masked.replace(/(^|\s)#([a-zA-Z0-9_/-]+)/g, (full, pre: string, tag: string) =>
+      tagSet.has(tag.toLowerCase()) ? pre : full
+    );
+    inlineCodes.forEach((code, idx) => {
+      masked = masked.replace(`\u0000IC${idx}\u0000`, () => code);
+    });
+    return masked.replace(/[ \t]{2,}/g, ' ').trimEnd();
+  }).trim();
+}
+
+export function applySlideContentFilters(text: string, filters?: SlideFilterConfig): string {
+  if (!filters || !text) return text;
+  let out = text;
+  if (filters.stripRendererMacros) {
+    out = stripRendererMacrosOutsideFences(out);
+  }
+  if (filters.hiddenTags.length > 0) {
+    out = stripSpecificTags(out, new Set(filters.hiddenTags.map(normalizeTagName).filter(Boolean)));
+  }
+  return out.trim();
 }
 
 export function isNoteText(clean: string): boolean {
@@ -278,33 +619,57 @@ function collectNoteChildren(children: LogseqBlockNode[] | undefined, notesOut: 
   }
 }
 
-export function toSlideBlockItem(block: LogseqBlockNode, notesOut: string[]): SlideBlockItem | null {
+export function toSlideBlockItems(
+  block: LogseqBlockNode,
+  notesOut: string[],
+  filters?: SlideFilterConfig
+): SlideBlockItem[] {
   const { clean, properties } = stripBlockProperties(block.content || '');
+  const skipSet = filters?.skipBlockTags?.length
+    ? new Set(filters.skipBlockTags.map(normalizeTagName).filter(Boolean))
+    : null;
+  if (skipSet && hasMatchingTag(clean, skipSet)) {
+    return [];
+  }
+
   const propNote = getSlideNotesProp(properties, block.properties);
   if (propNote) {
     notesOut.push(propNote);
   }
 
-  const cleanedText = cleanSlideTag(clean);
+  const cleanedText = applySlideContentFilters(cleanSlideTag(clean), filters);
   if (isNoteText(cleanedText)) {
     const note = extractNoteText(cleanedText);
     if (note) notesOut.push(note);
     collectNoteChildren(block.children, notesOut);
-    return null;
+    return [];
   }
 
-  const children = (block.children ?? [])
-    .map((c) => toSlideBlockItem(c, notesOut))
-    .filter((c): c is SlideBlockItem => c !== null);
+  const children = (block.children ?? []).flatMap((c) => toSlideBlockItems(c, notesOut, filters));
 
-  if (!cleanedText && children.length === 0) return null;
+  // If stripping {{renderer ...}} or tags emptied the parent block, lift its children (e.g. Mermaid diagram) cleanly
+  if (!cleanedText && children.length > 0) {
+    return children;
+  }
+  if (!cleanedText && children.length === 0) return [];
 
-  return {
-    uuid: block.uuid,
-    content: cleanedText,
-    children,
-    properties: { ...(block.properties ?? {}), ...properties },
-  };
+  return [
+    {
+      uuid: block.uuid,
+      content: cleanedText,
+      children,
+      properties: { ...(block.properties ?? {}), ...properties },
+    },
+  ];
+}
+
+export function toSlideBlockItem(
+  block: LogseqBlockNode,
+  notesOut: string[],
+  filters?: SlideFilterConfig
+): SlideBlockItem | null {
+  const items = toSlideBlockItems(block, notesOut, filters);
+  return items[0] ?? null;
 }
 
 function appendNotes(slide: SlideNode, notes: string[]): void {
@@ -315,10 +680,14 @@ function appendNotes(slide: SlideNode, notes: string[]): void {
 function processBlockList(
   blocks: LogseqBlockNode[],
   slides: SlideNode[],
-  pageName?: string
+  pageName?: string,
+  filters?: SlideFilterConfig
 ): boolean {
   let currentSlide: SlideNode | null = slides.length > 0 ? slides[slides.length - 1] : null;
   let forceNewSlide = false;
+  const skipSet = filters?.skipBlockTags?.length
+    ? new Set(filters.skipBlockTags.map(normalizeTagName).filter(Boolean))
+    : null;
 
   const startSlide = (title: string, uuid?: string): SlideNode => {
     const slide: SlideNode = {
@@ -341,7 +710,10 @@ function processBlockList(
     }
 
     const { clean, properties } = stripBlockProperties(block.content || '');
-    const cleanedText = cleanSlideTag(clean);
+    if (skipSet && hasMatchingTag(clean, skipSet)) {
+      continue;
+    }
+    const cleanedText = applySlideContentFilters(cleanSlideTag(clean), filters);
 
     // Skip empty property-only page header blocks
     if (!cleanedText && (!block.children || block.children.length === 0)) {
@@ -358,6 +730,7 @@ function processBlockList(
     if (h1Match || taggedSlide) {
       const title = h1Match ? h1Match[1].trim() : firstLine.replace(/^#{1,6}\s+/, '').trim();
       const slide = startSlide(title, block.uuid);
+      if (title) slide.explicitTitle = true;
       const layout = parseLayout(properties, block.properties);
       if (layout) slide.layout = layout;
       if (isNoAutoSplit(properties, block.properties)) slide.noAutoSplit = true;
@@ -370,7 +743,6 @@ function processBlockList(
 
       if (restLines) {
         slide.bodyBlocks.push({
-          uuid: block.uuid,
           content: restLines,
           children: [],
         });
@@ -381,16 +753,21 @@ function processBlockList(
       for (let i = 0; i < children.length; i++) {
         const child = children[i];
         const { clean: childClean, properties: childProps } = stripBlockProperties(child.content || '');
-        const childFirst = childClean.split('\n')[0]?.trim() ?? '';
+        if (skipSet && hasMatchingTag(childClean, skipSet)) {
+          continue;
+        }
+        const childFirst = applySlideContentFilters(cleanSlideTag(childClean), filters)
+          .split('\n')[0]
+          ?.trim() ?? '';
         if (isDividerBlock(child.content || '') || H1_RE.test(childFirst) || hasSlideTag(child, childProps)) {
           appendNotes(slide, notes);
-          forceNewSlide = processBlockList(children.slice(i), slides, pageName);
+          forceNewSlide = processBlockList(children.slice(i), slides, pageName, filters);
           currentSlide = slides[slides.length - 1] ?? null;
           notes.length = 0;
           break;
         }
-        const item = toSlideBlockItem(child, notes);
-        if (item) slide.bodyBlocks.push(item);
+        const items = toSlideBlockItems(child, notes, filters);
+        if (items.length > 0) slide.bodyBlocks.push(...items);
       }
 
       appendNotes(slide, notes);
@@ -399,11 +776,11 @@ function processBlockList(
 
     // Case 2: Regular block (including `## Subtitle`, paragraphs, tables, images, etc.)
     const notes: string[] = [];
-    const item = toSlideBlockItem(block, notes);
-    if (!item && notes.length === 0) {
+    const items = toSlideBlockItems(block, notes, filters);
+    if (items.length === 0 && notes.length === 0) {
       continue;
     }
-    if (!item && currentSlide && !forceNewSlide) {
+    if (items.length === 0 && currentSlide && !forceNewSlide) {
       appendNotes(currentSlide, notes);
       continue;
     }
@@ -417,8 +794,8 @@ function processBlockList(
     if (isNoAutoSplit(properties, block.properties) && currentSlide) {
       currentSlide.noAutoSplit = true;
     }
-    if (item && currentSlide) {
-      currentSlide.bodyBlocks.push(item);
+    if (items.length > 0 && currentSlide) {
+      currentSlide.bodyBlocks.push(...items);
     }
     if (currentSlide) {
       appendNotes(currentSlide, notes);
@@ -431,10 +808,10 @@ function processBlockList(
 export function parseBlocksToSlides(
   blocks: LogseqBlockNode[],
   pageName?: string,
-  options?: { autoSplit?: boolean; maxWeight?: number }
+  options?: { autoSplit?: boolean; maxWeight?: number; filters?: SlideFilterConfig }
 ): SlideNode[] {
   const slides: SlideNode[] = [];
-  processBlockList(blocks, slides, pageName);
+  processBlockList(blocks, slides, pageName, options?.filters);
 
   if (slides.length === 0 && pageName) {
     slides.push({
@@ -677,23 +1054,227 @@ function toFileUrl(graphPath: string, relativeAssetPath: string): string {
   return encoded.startsWith('/') ? `file://${encoded}` : `file:///${encoded}`;
 }
 
-export function resolveAssetPath(url: string, graphPath?: string): string {
-  const trimmed = url.trim();
-  if (!graphPath) return trimmed;
-  if (/^(?:https?:|data:|blob:|file:)/i.test(trimmed)) return trimmed;
+function toAbsoluteFileUrl(absPath: string): string {
+  const normalized = absPath.replace(/\\/g, '/');
+  const encoded = encodeFilePathSegments(normalized);
+  return encoded.startsWith('/') ? `file://${encoded}` : `file:///${encoded}`;
+}
+
+export function normalizeGraphRelativeAssetPath(url: string, isWikilink = false): string | null {
+  const { url: extracted } = parseMarkdownMediaTarget(url);
+  const clean = extracted.trim().replace(/^file:(?!\/\/)/i, '').replace(/\\/g, '/');
+  if (!clean) return null;
+  if (/^(?:https?:|data:|blob:|file:\/\/|assets:|lsp:)/i.test(clean)) return null;
+  if (/^[a-zA-Z]:\//.test(clean)) return null;
+
+  if (clean.startsWith('../assets/')) return `assets/${clean.slice('../assets/'.length)}`;
+  if (clean.startsWith('./assets/')) return `assets/${clean.slice('./assets/'.length)}`;
+  if (clean.startsWith('assets/')) return clean;
+  if (clean.startsWith('/assets/')) return clean.slice(1);
+  if (clean.startsWith('../pages/')) return `pages/${clean.slice('../pages/'.length)}`;
+  if (clean.startsWith('./pages/')) return `pages/${clean.slice('./pages/'.length)}`;
+  if (clean.startsWith('pages/')) return clean;
+  if (clean.startsWith('../')) return clean.slice(3);
+  if (clean.startsWith('./')) return clean.slice(2);
+  if (isWikilink && !clean.startsWith('/')) {
+    return clean.includes('/') ? clean : `assets/${clean}`;
+  }
+  return null;
+}
+
+export function resolveFallbackFileUrl(
+  url: string,
+  graphPath?: string,
+  isWikilink = false
+): string | undefined {
+  const { url: extracted } = parseMarkdownMediaTarget(url);
+  const clean = extracted.trim().replace(/^file:(?!\/\/)/i, '');
+  if (!clean || /^(?:https?:|data:|blob:|assets:|lsp:)/i.test(clean)) return undefined;
+  if (/^file:\/\//i.test(clean)) return clean;
+
+  const rel = normalizeGraphRelativeAssetPath(clean, isWikilink);
+  if (rel && graphPath) {
+    return toFileUrl(graphPath, rel);
+  }
+  const normalized = clean.replace(/\\/g, '/');
+  if (/^[a-zA-Z]:\//.test(normalized) || (normalized.startsWith('/') && !normalized.startsWith('/assets/'))) {
+    return toAbsoluteFileUrl(normalized);
+  }
+  return undefined;
+}
+
+export function resolveAssetPath(
+  url: string,
+  graphPath?: string,
+  assetUrlMap?: ReadonlyMap<string, string>,
+  isWikilink = false
+): string {
+  const { url: extracted } = parseMarkdownMediaTarget(url);
+  const trimmed = extracted.trim().replace(/^file:(?!\/\/)/i, '');
+  if (!trimmed) return trimmed;
+
+  if (assetUrlMap) {
+    const direct = assetUrlMap.get(trimmed);
+    if (direct) return direct;
+    const relKey = normalizeGraphRelativeAssetPath(trimmed, isWikilink);
+    if (relKey) {
+      const mapped = assetUrlMap.get(relKey);
+      if (mapped) return mapped;
+    }
+  }
+
+  if (/^(?:https?:|data:|blob:|file:\/\/|assets:|lsp:)/i.test(trimmed)) return trimmed;
+
+  const rel = normalizeGraphRelativeAssetPath(trimmed, isWikilink);
+  if (rel && graphPath) {
+    return toFileUrl(graphPath, rel);
+  }
 
   const normalizedUrl = trimmed.replace(/\\/g, '/');
-  if (normalizedUrl.startsWith('../assets/')) {
-    return toFileUrl(graphPath, `assets/${normalizedUrl.slice('../assets/'.length)}`);
+  if (/^[a-zA-Z]:\//.test(normalizedUrl) || (normalizedUrl.startsWith('/') && !normalizedUrl.startsWith('/assets/'))) {
+    return toAbsoluteFileUrl(normalizedUrl);
   }
-  if (normalizedUrl.startsWith('./assets/')) {
-    return toFileUrl(graphPath, `assets/${normalizedUrl.slice('./assets/'.length)}`);
-  }
-  if (normalizedUrl.startsWith('assets/')) {
-    return toFileUrl(graphPath, normalizedUrl);
-  }
-  if (normalizedUrl.startsWith('/assets/')) {
-    return toFileUrl(graphPath, normalizedUrl.slice(1));
-  }
+
   return trimmed;
+}
+
+export function collectSlidesLocalAssetPaths(slides: SlideNode[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+
+  const scanText = (text: string) => {
+    for (const ref of extractMediaReferencesFromText(text)) {
+      const rel = normalizeGraphRelativeAssetPath(ref.rawPath, Boolean(ref.isWikilink));
+      if (rel && !seen.has(rel)) {
+        seen.add(rel);
+        out.push(rel);
+      }
+    }
+  };
+
+  const walkBlocks = (blocks: SlideBlockItem[]) => {
+    for (const b of blocks) {
+      if (b.content) scanText(b.content);
+      if (b.children.length) walkBlocks(b.children);
+    }
+  };
+
+  for (const slide of slides) {
+    if (slide.title) scanText(slide.title);
+    walkBlocks(slide.bodyBlocks);
+  }
+
+  return out;
+}
+
+export function extractSlideImageUrls(
+  slide: SlideNode,
+  graphPath?: string,
+  assetUrlMap?: ReadonlyMap<string, string>
+): string[] {
+  const urls: string[] = [];
+  const seen = new Set<string>();
+
+  const scan = (text: string) => {
+    for (const ref of extractMediaReferencesFromText(text)) {
+      if (ref.kind !== 'image') continue;
+      const resolved = resolveAssetPath(ref.rawPath, graphPath, assetUrlMap, Boolean(ref.isWikilink));
+      if (resolved && !seen.has(resolved)) {
+        seen.add(resolved);
+        urls.push(resolved);
+      }
+    }
+  };
+
+  const walk = (blocks: SlideBlockItem[]) => {
+    for (const b of blocks) {
+      if (b.content) scan(b.content);
+      if (b.children.length) walk(b.children);
+    }
+  };
+
+  if (slide.title) scan(slide.title);
+  walk(slide.bodyBlocks);
+  return urls;
+}
+
+function serializeSlideBlockTreeToMarkdown(block: SlideBlockItem, depth = 0): string {
+  const lines: string[] = [];
+  const indent = '  '.repeat(depth);
+  const content = block.content.trim();
+  if (content) {
+    if (depth === 0) {
+      lines.push(content);
+    } else {
+      const [first, ...rest] = content.split('\n');
+      lines.push(`${indent}- ${first}`);
+      for (const line of rest) {
+        lines.push(`${indent}  ${line}`);
+      }
+    }
+  }
+  const nextDepth = depth === 0 && !content ? 0 : depth + 1;
+  for (const child of block.children) {
+    const sub = serializeSlideBlockTreeToMarkdown(child, nextDepth);
+    if (sub) lines.push(sub);
+  }
+  return lines.join('\n');
+}
+
+function makePartLabelFromContent(content: string): string {
+  const media = extractMediaReferencesFromText(content);
+  if (media.length > 0 && countStandaloneImageBlockItems(content) > 0) {
+    const file = media[0].rawPath.split(/[\\/]/).pop() || 'image';
+    return `Image: ${media[0].label || file}`.slice(0, 60);
+  }
+  const first = content.trim().split('\n')[0]?.trim() || 'Slide content';
+  return first.length > 60 ? `${first.slice(0, 57)}...` : first;
+}
+
+export function slideBlocksToDeckParts(
+  blocks: SlideBlockItem[],
+  defaultPageName?: string
+): Omit<DeckContentPart, 'id'>[] {
+  const parts: Omit<DeckContentPart, 'id'>[] = [];
+  const seenUuids = new Set<string>();
+
+  const visit = (items: SlideBlockItem[]) => {
+    for (const item of items) {
+      if (item.uuid) {
+        if (seenUuids.has(item.uuid)) continue;
+        seenUuids.add(item.uuid);
+        parts.push({
+          kind: 'block',
+          pageName: defaultPageName,
+          blockUuid: item.uuid,
+          label: makePartLabelFromContent(item.content),
+        });
+        continue;
+      }
+
+      // Synthetic split heading wrapper (e.g. `## Section` whose children were auto-split):
+      // emit the heading as custom markdown and preserve live block links for its intact children
+      if (/^#{2,6}\s+/.test(item.content.trim()) && item.children.length > 0) {
+        parts.push({
+          kind: 'custom',
+          label: makePartLabelFromContent(item.content),
+          customMarkdown: item.content.trim(),
+        });
+        visit(item.children);
+        continue;
+      }
+
+      const md = serializeSlideBlockTreeToMarkdown(item, 0).trim();
+      if (md) {
+        parts.push({
+          kind: 'custom',
+          label: makePartLabelFromContent(md),
+          customMarkdown: md,
+        });
+      }
+    }
+  };
+
+  visit(blocks);
+  return parts;
 }

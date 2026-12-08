@@ -1,7 +1,13 @@
 import '@logseq/libs';
 import { LogseqService } from '../services/logseqService';
+import { getSlideFilterConfig, setHideAllTagsSetting } from '../services/settings';
 import type { AspectRatio, SlideNode, ThemeId } from '../types';
-import { escapeHtml, hydrateMermaidDiagrams, renderSlideHtml } from './renderer';
+import {
+  attachAssetFallbackHandler,
+  escapeHtml,
+  hydrateMermaidDiagrams,
+  renderSlideHtml,
+} from './renderer';
 import { exportDeckToHtml, printDeckToPdf } from './exporter';
 import { ICONS } from './icons';
 import {
@@ -23,6 +29,8 @@ export class PresentationPlayer {
   private logseqMode: 'light' | 'dark' = 'dark';
   private title = 'Presentation';
   private graphPath?: string;
+  private assetUrlMap: ReadonlyMap<string, string> = new Map();
+  private hideAllTags = false;
   private showNotes = false;
   private showGrid = false;
   private blackout = false;
@@ -63,6 +71,14 @@ export class PresentationPlayer {
     return this.overlay !== null;
   }
 
+  refreshFromSettings(): void {
+    if (!this.overlay) return;
+    this.hideAllTags = getSlideFilterConfig().hideAllTags;
+    const cb = this.overlay.querySelector<HTMLInputElement>('.lsp-hide-tags-toggle');
+    if (cb) cb.checked = this.hideAllTags;
+    void this.renderCurrentSlide();
+  }
+
   private resolveEffectivePolarity(): 'light' | 'dark' {
     return getThemePolarity(this.theme, this.logseqMode);
   }
@@ -79,6 +95,7 @@ export class PresentationPlayer {
     theme?: ThemeId;
     aspectRatio?: AspectRatio;
     graphPath?: string;
+    assetUrlMap?: ReadonlyMap<string, string>;
     startIndex?: number;
     presentationMode?: boolean;
     onClose?: (reason?: 'close' | 'navigate') => void;
@@ -100,6 +117,10 @@ export class PresentationPlayer {
     this.theme = options.theme ?? 'logseq';
     this.aspectRatio = options.aspectRatio ?? '16:9';
     this.graphPath = options.graphPath;
+    this.hideAllTags = getSlideFilterConfig().hideAllTags;
+    this.assetUrlMap =
+      options.assetUrlMap ??
+      (await LogseqService.getInstance().resolveAssetUrlMap(this.slides, this.graphPath));
     this.currentIndex = Math.max(0, Math.min(options.startIndex ?? 0, this.slides.length - 1));
     this.presentationMode = Boolean(options.presentationMode);
     this.onCloseCallback = options.onClose;
@@ -260,6 +281,10 @@ export class PresentationPlayer {
           <select class="lsp-ratio-select" title="Aspect Ratio">
             ${renderAspectRatioOptionsHtml(this.aspectRatio)}
           </select>
+          <label class="lsp-inline-toggle" title="Hide all #tags on slides">
+            <input type="checkbox" class="lsp-hide-tags-toggle" ${this.hideAllTags ? 'checked' : ''} />
+            <span>Hide #tags</span>
+          </label>
           <button class="lsp-btn-icon ${this.presentationMode ? 'lsp-btn-primary' : ''}" data-action="presentation-mode" title="Toggle Presentation Mode (P)">${ICONS.play} Present</button>
           <button class="lsp-btn-icon" data-action="source" title="Open Source in Logseq">${ICONS.external}</button>
           <button class="lsp-btn-icon" data-action="grid" title="Slide Overview (G)">${ICONS.grid}</button>
@@ -304,6 +329,14 @@ export class PresentationPlayer {
       this.aspectRatio = ratioSelect.value as AspectRatio;
       const frame = el.querySelector<HTMLElement>('.lsp-slide-frame');
       if (frame) frame.className = `lsp-slide-frame ${getAspectRatioClass(this.aspectRatio)}`;
+    });
+
+    const hideTagsToggle = el.querySelector<HTMLInputElement>('.lsp-hide-tags-toggle');
+    hideTagsToggle?.addEventListener('change', () => {
+      this.hideAllTags = hideTagsToggle.checked;
+      setHideAllTagsSetting(this.hideAllTags);
+      if (this.presentationMode) this.bumpChromeVisibility();
+      void this.renderCurrentSlide();
     });
 
     el.addEventListener('click', async (e) => {
@@ -373,14 +406,19 @@ export class PresentationPlayer {
         await exportDeckToHtml(this.title, this.slides, this.theme, this.graphPath, {
           logseqMode: this.logseqMode,
           aspectRatio: this.aspectRatio,
+          assetUrlMap: this.assetUrlMap,
+          hideAllTags: this.hideAllTags,
         });
       else if (action === 'pdf')
         await printDeckToPdf(this.title, this.slides, this.theme, this.graphPath, {
           logseqMode: this.logseqMode,
           aspectRatio: this.aspectRatio,
+          assetUrlMap: this.assetUrlMap,
+          hideAllTags: this.hideAllTags,
         });
     });
 
+    attachAssetFallbackHandler(el);
     document.body.appendChild(el);
     this.overlay = el;
   }
@@ -411,6 +449,8 @@ export class PresentationPlayer {
       deckTitle: this.title,
       slideIndex: this.currentIndex,
       slideTotal: this.slides.length,
+      assetUrlMap: this.assetUrlMap,
+      hideAllTags: this.hideAllTags,
     });
     frame.scrollTop = 0;
 

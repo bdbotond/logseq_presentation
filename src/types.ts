@@ -32,6 +32,7 @@ export interface SlideNode {
   noAutoSplit?: boolean;
   sourcePage?: string;
   sourceUuid?: string;
+  explicitTitle?: boolean;
 }
 
 export interface PageBlockOutlineItem {
@@ -39,8 +40,9 @@ export interface PageBlockOutlineItem {
   pageName: string;
   depth: number;
   preview: string;
-  kind: 'h1' | 'h2' | 'table' | 'image' | 'code' | 'block';
+  kind: 'h1' | 'h2' | 'table' | 'image' | 'video' | 'audio' | 'pdf' | 'embed' | 'code' | 'block';
   childCount: number;
+  mediaCount?: number;
 }
 
 export interface DeckContentPart {

@@ -5,10 +5,12 @@ vi.mock('@logseq/libs', () => ({}));
 import {
   buildDeckGraphBlocks,
   collectDeckSourcePages,
+  extractSlideImageUrls,
   getDeckGraphPageName,
   parseBlocksToSlides,
   parseGraphPageToDeck,
   resolveAssetPath,
+  slideBlocksToDeckParts,
   stripBlockProperties,
 } from '../slideParser';
 import { LogseqService } from '../logseqService';
@@ -732,5 +734,252 @@ describe('DeckStore concurrency and validation', () => {
     expect(imported.id).not.toBe('orig-deck');
     expect(imported.slides[0].id).not.toBe('orig-slide');
     expect(imported.slides[0].parts[0].id).not.toBe('orig-part');
+  });
+
+  it('replaceSlideWithSlides unpacks a slide in-place preserving surrounding slide order', async () => {
+    (globalThis as any).logseq = {
+      FileStorage: { getItem: vi.fn(async () => null), setItem: vi.fn(async () => {}) },
+    };
+
+    const store = new DeckStore();
+    const deck = await store.createDeck('Order Test');
+    const first = await store.addSlide(deck.id, 'Before');
+    const middle = await store.addSlide(deck.id, 'WholePage', [
+      { kind: 'page', pageName: 'WholePage', label: 'WholePage' },
+    ]);
+    const last = await store.addSlide(deck.id, 'After');
+
+    const unpacked = await store.replaceSlideWithSlides(deck.id, middle!.id, [
+      { title: 'Part A', parts: [{ kind: 'custom', label: 'A', customMarkdown: 'Alpha' }] },
+      { title: 'Part B', parts: [{ kind: 'custom', label: 'B', customMarkdown: 'Beta' }] },
+    ]);
+
+    expect(unpacked).toHaveLength(2);
+    expect(store.getDeck(deck.id)!.slides.map((s) => s.title)).toEqual([
+      first!.title,
+      'Part A',
+      'Part B',
+      last!.title,
+    ]);
+  });
+});
+
+describe('whole-page live sync, unpacking, drawers, tuples, and Assets.makeUrl', () => {
+  const originalLogseq = (globalThis as any).logseq;
+
+  afterEach(() => {
+    (globalThis as any).logseq = originalLogseq;
+  });
+
+  it('strips :LOGBOOK: drawers outside fences while keeping :LOGBOOK: inside code blocks', () => {
+    const res = stripBlockProperties(
+      'DOING Ship feature\n:LOGBOOK:\nCLOCK: [2026-12-08 Tue 10:00]--[2026-12-08 Tue 10:25] =>  00:25\n:END:\nslide-layout:: two-column\n```text\n:LOGBOOK:\nkeep me\n:END:\n```'
+    );
+    expect(res.properties['slide-layout']).toBe('two-column');
+    expect(res.clean).toContain('DOING Ship feature');
+    expect(res.clean).not.toContain('CLOCK:');
+    expect(res.clean).toContain('keep me');
+  });
+
+  it('hydrates BlockUUIDTuple children, supports original-name, and detects multiline/wikilink media in outline', async () => {
+    (globalThis as any).logseq = {
+      Editor: {
+        getAllPages: vi.fn(async () => [
+          { name: 'architecture notes', 'original-name': 'Architecture Notes' },
+          { name: 'architecture notes' },
+        ]),
+        getCurrentPage: vi.fn(async () => ({ 'original-name': 'Architecture Notes' })),
+        getPageBlocksTree: vi.fn(async () => [
+          {
+            uuid: 'p1',
+            content: 'Overview caption\n![[arch_diagram.png]]',
+            children: [['uuid', 'tuple-child-1']],
+          },
+        ]),
+        getBlock: vi.fn(async (uuid: string) =>
+          uuid === 'tuple-child-1'
+            ? { uuid: 'tuple-child-1', content: '![demo.mp4](../assets/demo.mp4)', children: [] }
+            : null
+        ),
+      },
+    };
+
+    const svc = new LogseqService();
+    expect(await svc.listPages()).toEqual(['Architecture Notes']);
+    expect(await svc.getCurrentPageName()).toBe('Architecture Notes');
+
+    const outline = await svc.getPageOutlineBlocks('Architecture Notes');
+    expect(outline).toHaveLength(2);
+    expect(outline[0].kind).toBe('image');
+    expect(outline[0].preview).toContain('arch_diagram.png');
+    expect(outline[1].uuid).toBe('tuple-child-1');
+    expect(outline[1].kind).toBe('video');
+
+    const slides = await svc.fetchPageSlides('Architecture Notes');
+    expect(slides[0].bodyBlocks[0].children[0].content).toContain('demo.mp4');
+  });
+
+  it('unpacks nested --- splits, auto-split sections, and images without dropping blocks or breaking on title rename', async () => {
+    const blocksByUuid: Record<string, LogseqBlockNode> = {
+      u1: {
+        uuid: 'u1',
+        content: '# Main Topic #slide\nLead intro',
+        children: [
+          { uuid: 'c1', content: 'First nested bullet', children: [] },
+          { uuid: 'sep', content: '---', children: [] },
+          { uuid: 'c2', content: 'Post-divider nested bullet', children: [] },
+          { uuid: 'c3', content: '![chart](../assets/chart.png)', children: [] },
+        ],
+      },
+      c1: { uuid: 'c1', content: 'First nested bullet', children: [] },
+      c2: { uuid: 'c2', content: 'Post-divider nested bullet', children: [] },
+      c3: { uuid: 'c3', content: '![chart](../assets/chart.png)', children: [] },
+    };
+
+    (globalThis as any).logseq = {
+      Editor: {
+        getPageBlocksTree: vi.fn(async () => [blocksByUuid.u1]),
+        getBlock: vi.fn(async (uuid: string) => blocksByUuid[uuid] ?? null),
+      },
+      Assets: {
+        makeUrl: vi.fn(async (rel: string) => `assets://graph/${rel}`),
+      },
+    };
+
+    const svc = new LogseqService();
+    const deck = {
+      id: 'd-live',
+      title: 'Deck',
+      theme: 'logseq' as const,
+      updatedAt: 0,
+      slides: [
+        {
+          id: 'wp-1',
+          title: 'SourcePage',
+          parts: [{ id: 'p-1', kind: 'page' as const, pageName: 'SourcePage', label: 'SourcePage' }],
+        },
+      ],
+    };
+
+    const { slides, groups } = await svc.resolveExpandedDeckOutline(deck);
+    expect(slides).toHaveLength(2);
+    expect(groups[0].slides).toHaveLength(2);
+    expect(slides[0].title).toBe('Main Topic');
+    expect(slides[0].bodyBlocks.map((b) => b.content)).toEqual(['Lead intro', 'First nested bullet']);
+    expect(slides[1].bodyBlocks.map((b) => b.content)).toEqual([
+      'Post-divider nested bullet',
+      '![chart](../assets/chart.png)',
+    ]);
+
+    const assetMap = await svc.resolveAssetUrlMap(slides, '/graph');
+    expect(assetMap.get('assets/chart.png')).toBe('assets://graph/assets/chart.png');
+    expect(extractSlideImageUrls(slides[1], '/graph', assetMap)).toEqual([
+      'assets://graph/assets/chart.png',
+    ]);
+
+    // Unpack both expanded slides and verify every block & image resolves cleanly even after renaming title
+    const unpackedSlide1Parts = slideBlocksToDeckParts(slides[0].bodyBlocks, slides[0].sourcePage);
+    const unpackedSlide2Parts = slideBlocksToDeckParts(slides[1].bodyBlocks, slides[1].sourcePage);
+    expect(unpackedSlide2Parts.map((p) => p.blockUuid)).toEqual(['c2', 'c3']);
+
+    const resolvedAfterRename = await svc.resolveDeckSlideEntry({
+      id: 'unpacked-1',
+      title: 'Renamed Main Topic',
+      parts: unpackedSlide1Parts.map((p, i) => ({ ...p, id: `up-${i}` })),
+    });
+    expect(resolvedAfterRename[0].bodyBlocks.map((b) => b.content)).toEqual([
+      'Lead intro',
+      'First nested bullet',
+    ]);
+
+    const resolvedUnpacked2 = await svc.resolveDeckSlideEntry({
+      id: 'unpacked-2',
+      title: 'Slide 2',
+      parts: unpackedSlide2Parts.map((p, i) => ({ ...p, id: `up2-${i}` })),
+    });
+    expect(resolvedUnpacked2[0].bodyBlocks.map((b) => b.content)).toEqual([
+      'Post-divider nested bullet',
+      '![chart](../assets/chart.png)',
+    ]);
+  });
+
+  it('keeps 2-3 consecutive standalone images together on one slide in a grid instead of over-splitting', () => {
+    const blocks: LogseqBlockNode[] = [
+      {
+        uuid: '1',
+        content: '# Gallery',
+        children: [
+          { uuid: 'b1', content: 'Key visual comparison', children: [] },
+          { uuid: 'i1', content: '![A](../assets/a.png)', children: [] },
+          { uuid: 'i2', content: '![[b.png]]', children: [] },
+          { uuid: 'i3', content: '[[../assets/c.png]]', children: [] },
+        ],
+      },
+    ];
+    const slides = parseBlocksToSlides(blocks, 'GalleryPage');
+    expect(slides).toHaveLength(1);
+    expect(extractSlideImageUrls(slides[0], '/home/user/graph')).toEqual([
+      'file:///home/user/graph/assets/a.png',
+      'file:///home/user/graph/assets/b.png',
+      'file:///home/user/graph/assets/c.png',
+    ]);
+  });
+
+  it('strips {{renderer :better-mermaid}} and lifts child Mermaid block, strips hiddenTags, and skips skipBlockTags', () => {
+    const blocks: LogseqBlockNode[] = [
+      {
+        uuid: '1',
+        content: '# System Flow #reference',
+        children: [
+          {
+            uuid: '2',
+            content: '{{renderer :better-mermaid}}',
+            children: [
+              {
+                uuid: '3',
+                content: '```mermaid\nflowchart LR\n  A --> B\n```',
+                children: [],
+              },
+            ],
+          },
+          { uuid: '4', content: 'Cited claim #reference and #[[card]] with #keep', children: [] },
+          {
+            uuid: '5',
+            content: 'Internal draft #skip',
+            children: [{ uuid: '6', content: 'Hidden child', children: [] }],
+          },
+          { uuid: '7', content: 'Inline `{{renderer :keep-in-code}}` stays', children: [] },
+        ],
+      },
+    ];
+
+    const filtered = parseBlocksToSlides(blocks, 'FilterPage', {
+      filters: {
+        stripRendererMacros: true,
+        hideAllTags: false,
+        hiddenTags: ['reference', 'card'],
+        skipBlockTags: ['skip', 'no-slide'],
+      },
+    });
+
+    expect(filtered).toHaveLength(1);
+    expect(filtered[0].title).toBe('System Flow');
+    // Mermaid child is lifted directly as bodyBlocks[0] with no empty {{renderer}} wrapper
+    expect(filtered[0].bodyBlocks).toHaveLength(3);
+    expect(filtered[0].bodyBlocks[0].content).toContain('```mermaid');
+    expect(filtered[0].bodyBlocks[1].content).toBe('Cited claim and with #keep');
+    expect(filtered[0].bodyBlocks[2].content).toContain('`{{renderer :keep-in-code}}`');
+
+    // When stripRendererMacros is false, {{renderer :better-mermaid}} is preserved
+    const unfiltered = parseBlocksToSlides(blocks, 'FilterPage', {
+      filters: {
+        stripRendererMacros: false,
+        hideAllTags: false,
+        hiddenTags: [],
+        skipBlockTags: [],
+      },
+    });
+    expect(unfiltered[0].bodyBlocks[0].content).toBe('{{renderer :better-mermaid}}');
+    expect(unfiltered[0].bodyBlocks[2].content).toContain('Internal draft #skip');
   });
 });

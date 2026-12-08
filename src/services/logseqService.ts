@@ -1,4 +1,4 @@
-import '@logseq/libs';
+import type {} from '@logseq/libs';
 import type {
   DeckSlideEntry,
   LogseqBlockNode,
@@ -8,30 +8,48 @@ import type {
   SlideNode,
 } from '../types';
 import {
-  IMAGE_MD_RE,
+  applySlideContentFilters,
   autoSplitLongSlides,
   buildDeckGraphBlocks,
+  cleanSlideTag,
+  collectSlidesLocalAssetPaths,
+  extractMediaReferencesFromText,
   getDeckGraphPageName,
   hasSlideTag,
   isDividerBlock,
   parseBlocksToSlides,
   parseGraphPageToDeck,
   stripBlockProperties,
-  toSlideBlockItem,
+  toSlideBlockItems,
   type GraphBlockSpec,
 } from './slideParser';
+import { getSlideFilterConfig, type SlideFilterConfig } from './settings';
 
 const EMBED_BLOCK_RE = /\{\{embed\s+\(\(([0-9a-f-]+)\)\)\}\}|\(\(([0-9a-f-]+)\)\)/gi;
 const EMBED_PAGE_RE = /\{\{embed\s+\[\[([^\]]+)\]\]\}\}/gi;
+const EMBED_ANY_RE = /\{\{embed\s+(?:\(\([0-9a-f-]+\)\)|\[\[[^\]]+\]\])\}\}/i;
 
-function detectBlockKind(clean: string): PageBlockOutlineItem['kind'] {
+function extractPageName(page: any): string | null {
+  if (!page || typeof page !== 'object') return null;
+  const raw = page.originalName || page['original-name'] || page.name;
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+}
+
+function detectBlockKind(clean: string): {
+  kind: PageBlockOutlineItem['kind'];
+  mediaCount?: number;
+} {
   const first = clean.split('\n')[0]?.trim() ?? '';
-  if (/^#\s+/.test(first)) return 'h1';
-  if (/^#{2,6}\s+/.test(first)) return 'h2';
-  if (/^\|.+\|\s*\n\s*\|[-:| ]+\|/.test(clean)) return 'table';
-  if (IMAGE_MD_RE.test(first)) return 'image';
-  if (/^```/.test(first)) return 'code';
-  return 'block';
+  const media = extractMediaReferencesFromText(clean);
+  const mediaCount = media.length > 0 ? media.length : undefined;
+
+  if (/^#\s+/.test(first)) return { kind: 'h1', mediaCount };
+  if (/^#{2,6}\s+/.test(first)) return { kind: 'h2', mediaCount };
+  if (/^\|.+\|\s*\n\s*\|[-:| ]+\|/.test(clean)) return { kind: 'table', mediaCount };
+  if (/^```/.test(first)) return { kind: 'code' };
+  if (EMBED_ANY_RE.test(clean)) return { kind: 'embed', mediaCount };
+  if (media.length > 0) return { kind: media[0].kind, mediaCount };
+  return { kind: 'block' };
 }
 
 function makePreview(clean: string, kind: PageBlockOutlineItem['kind']): string {
@@ -39,9 +57,26 @@ function makePreview(clean: string, kind: PageBlockOutlineItem['kind']): string 
     const header = clean.split('\n')[0]?.trim() || 'Table';
     return `Table: ${header.slice(0, 60)}`;
   }
-  if (kind === 'image') {
-    const match = clean.match(IMAGE_MD_RE);
-    return `Image: ${match?.[1] || match?.[2]?.split('/').pop() || 'image'}`;
+  if (kind === 'image' || kind === 'video' || kind === 'audio' || kind === 'pdf') {
+    const media = extractMediaReferencesFromText(clean);
+    const firstRef = media[0];
+    const fileLabel =
+      firstRef?.label || firstRef?.rawPath.split(/[\\/]/).pop() || kind.toUpperCase();
+    const firstLine = clean.split('\n')[0]?.trim() || '';
+    const prefix = kind === 'pdf' ? 'PDF' : kind.charAt(0).toUpperCase() + kind.slice(1);
+    const nonMediaFirst =
+      firstLine && extractMediaReferencesFromText(firstLine).length === 0 ? firstLine : '';
+    const extra = media.length > 1 ? ` (+${media.length - 1})` : '';
+    const text = nonMediaFirst
+      ? `${nonMediaFirst} — ${prefix}: ${fileLabel}${extra}`
+      : `${prefix}: ${fileLabel}${extra}`;
+    return text.length > 80 ? `${text.slice(0, 77)}...` : text;
+  }
+  if (kind === 'embed') {
+    const pageEmbed = clean.match(/\{\{embed\s+\[\[([^\]]+)\]\]\}\}/i);
+    if (pageEmbed) return `Embed page: [[${pageEmbed[1]}]]`;
+    const blkEmbed = clean.match(/\{\{embed\s+\(\(([0-9a-f-]+)\)\)\}\}/i);
+    if (blkEmbed) return `Embed block: ((${blkEmbed[1].slice(0, 8)}))`;
   }
   if (kind === 'code') {
     const lang = clean.match(/^```([a-zA-Z0-9_-]*)/)?.[1] || 'code';
@@ -59,15 +94,24 @@ function demoteH1Recursive(item: SlideBlockItem): SlideBlockItem {
   };
 }
 
-function blockNodeToSlideItem(node: LogseqBlockNode, notesOut: string[]): SlideBlockItem | null {
-  const item = toSlideBlockItem(node, notesOut);
-  if (!item) return null;
-  // Convert top-level H1 inside a composite slide part to H2 subtitle so it fits cleanly
-  return demoteH1Recursive(item);
+function blockNodeToSlideItems(
+  node: LogseqBlockNode,
+  notesOut: string[],
+  filters?: SlideFilterConfig
+): SlideBlockItem[] {
+  return toSlideBlockItems(node, notesOut, filters).map(demoteH1Recursive);
+}
+
+export interface ExpandedDeckEntryGroup {
+  entry: DeckSlideEntry;
+  entryIndex: number;
+  startIndex: number;
+  slides: SlideNode[];
 }
 
 export class LogseqService {
   private static instance: LogseqService;
+  private assetUrlCache = new Map<string, string>();
 
   static getInstance(): LogseqService {
     if (!LogseqService.instance) {
@@ -85,11 +129,51 @@ export class LogseqService {
     }
   }
 
+  async resolveAssetUrlMap(
+    slides: SlideNode[],
+    graphPath?: string
+  ): Promise<Map<string, string>> {
+    const relPaths = collectSlidesLocalAssetPaths(slides);
+    const result = new Map<string, string>();
+    if (relPaths.length === 0) return result;
+
+    const makeUrlFn = (logseq as any)?.Assets?.makeUrl;
+    if (typeof makeUrlFn !== 'function') return result;
+
+    await Promise.all(
+      relPaths.map(async (relPath) => {
+        const cacheKey = `${graphPath ?? ''}::${relPath}`;
+        const cached = this.assetUrlCache.get(cacheKey);
+        if (cached) {
+          result.set(relPath, cached);
+          return;
+        }
+        const candidates = relPath.startsWith('assets/')
+          ? [relPath, `../${relPath}`]
+          : [relPath];
+        for (const candidate of candidates) {
+          try {
+            const url = await makeUrlFn.call((logseq as any).Assets, candidate);
+            if (typeof url === 'string' && url.trim() && /^(?:assets:|file:|https?:|lsp:|blob:|data:)/i.test(url.trim())) {
+              const cleanUrl = url.trim();
+              this.assetUrlCache.set(cacheKey, cleanUrl);
+              result.set(relPath, cleanUrl);
+              return;
+            }
+          } catch {
+            // Fall through to next candidate or file:// fallback
+          }
+        }
+      })
+    );
+
+    return result;
+  }
+
   async getCurrentPageName(): Promise<string | null> {
     try {
       const page = await logseq.Editor.getCurrentPage();
-      if (!page) return null;
-      return (page as any).originalName || (page as any).name || null;
+      return extractPageName(page);
     } catch {
       return null;
     }
@@ -99,25 +183,85 @@ export class LogseqService {
     try {
       const pages = await logseq.Editor.getAllPages();
       if (!pages) return [];
-      return pages
-        .filter((p: any) => p && (p.originalName || p.name))
-        .map((p: any) => String(p.originalName || p.name))
-        .sort((a, b) => a.localeCompare(b));
+      const byLower = new Map<string, string>();
+      for (const p of pages) {
+        const name = extractPageName(p);
+        if (!name) continue;
+        const key = name.toLowerCase();
+        const existing = byLower.get(key);
+        // Prefer mixed-case originalName over lowercase internal name
+        if (!existing || (existing === existing.toLowerCase() && name !== name.toLowerCase())) {
+          byLower.set(key, name);
+        }
+      }
+      return Array.from(byLower.values()).sort((a, b) => a.localeCompare(b));
     } catch {
       return [];
     }
   }
 
+  private async hydrateBlockTree(
+    rawNodes: unknown[] | null | undefined,
+    seenUuids = new Set<string>()
+  ): Promise<LogseqBlockNode[]> {
+    if (!Array.isArray(rawNodes) || rawNodes.length === 0) return [];
+    const out: LogseqBlockNode[] = [];
+
+    for (const entry of rawNodes) {
+      if (!entry) continue;
+      if (Array.isArray(entry)) {
+        // Handle Logseq BlockUUIDTuple: ['uuid', '<uuid>']
+        if (entry[0] === 'uuid' && typeof entry[1] === 'string' && !seenUuids.has(entry[1])) {
+          const uuid = entry[1];
+          seenUuids.add(uuid);
+          try {
+            const fetched = (await logseq.Editor.getBlock(uuid, {
+              includeChildren: true,
+            })) as any;
+            if (fetched && typeof fetched === 'object') {
+              const children = await this.hydrateBlockTree(fetched.children, seenUuids);
+              out.push({
+                uuid: fetched.uuid || uuid,
+                content: typeof fetched.content === 'string' ? fetched.content : '',
+                properties: fetched.properties,
+                children,
+              });
+            }
+          } catch {
+            // Skip unreadable tuple block
+          }
+        }
+        continue;
+      }
+
+      if (typeof entry === 'object') {
+        const obj = entry as any;
+        const uuid = typeof obj.uuid === 'string' ? obj.uuid : '';
+        if (uuid) seenUuids.add(uuid);
+        const children = await this.hydrateBlockTree(obj.children, seenUuids);
+        out.push({
+          uuid,
+          content: typeof obj.content === 'string' ? obj.content : '',
+          properties: obj.properties,
+          children,
+        });
+      }
+    }
+
+    return out;
+  }
+
   async getPageOutlineBlocks(pageName: string): Promise<PageBlockOutlineItem[]> {
-    const tree = (await logseq.Editor.getPageBlocksTree(pageName)) as LogseqBlockNode[] | null;
-    if (!tree) return [];
+    const rawTree = await logseq.Editor.getPageBlocksTree(pageName);
+    const tree = await this.hydrateBlockTree(rawTree as unknown[] | null);
+    if (tree.length === 0) return [];
 
     const items: PageBlockOutlineItem[] = [];
     const walk = (nodes: LogseqBlockNode[], depth: number) => {
       for (const node of nodes) {
         const { clean } = stripBlockProperties(node.content || '');
         if (clean) {
-          const kind = detectBlockKind(clean);
+          const { kind, mediaCount } = detectBlockKind(clean);
           items.push({
             uuid: node.uuid,
             pageName,
@@ -125,6 +269,7 @@ export class LogseqService {
             preview: makePreview(clean, kind),
             kind,
             childCount: node.children?.length ?? 0,
+            mediaCount,
           });
         }
         if (node.children?.length) {
@@ -157,10 +302,9 @@ export class LogseqService {
           const branchVisited = new Set(visited);
           branchVisited.add(key);
           try {
-            const tree = (await logseq.Editor.getPageBlocksTree(refPage)) as
-              | LogseqBlockNode[]
-              | null;
-            if (tree && tree.length > 0) {
+            const rawTree = await logseq.Editor.getPageBlocksTree(refPage);
+            const tree = await this.hydrateBlockTree(rawTree as unknown[] | null);
+            if (tree.length > 0) {
               const sub = await this.resolveEmbedsInBlocks(tree, branchVisited, embedDepth + 1);
               extraChildren.push(...sub);
             }
@@ -179,9 +323,10 @@ export class LogseqService {
           const branchVisited = new Set(visited);
           branchVisited.add(key);
           try {
-            const target = (await logseq.Editor.getBlock(uuid, {
+            const rawTarget = await logseq.Editor.getBlock(uuid, {
               includeChildren: true,
-            })) as LogseqBlockNode | null;
+            });
+            const [target] = rawTarget ? await this.hydrateBlockTree([rawTarget]) : [];
             if (target) {
               const [resolvedTarget] = await this.resolveEmbedsInBlocks(
                 [target],
@@ -224,8 +369,9 @@ export class LogseqService {
     pageName: string,
     options?: { autoSplit?: boolean }
   ): Promise<SlideNode[]> {
-    const rawTree = (await logseq.Editor.getPageBlocksTree(pageName)) as LogseqBlockNode[] | null;
-    if (!rawTree || rawTree.length === 0) {
+    const rawTree = await logseq.Editor.getPageBlocksTree(pageName);
+    const hydratedTree = await this.hydrateBlockTree(rawTree as unknown[] | null);
+    if (hydratedTree.length === 0) {
       return [
         {
           id: `empty-${pageName}`,
@@ -237,37 +383,75 @@ export class LogseqService {
     }
 
     const visited = new Set<string>([`page:${pageName.toLowerCase()}`]);
-    const resolvedTree = await this.resolveEmbedsInBlocks(rawTree, visited, 0);
-    return parseBlocksToSlides(resolvedTree, pageName, options);
+    const resolvedTree = await this.resolveEmbedsInBlocks(hydratedTree, visited, 0);
+    return parseBlocksToSlides(resolvedTree, pageName, {
+      ...options,
+      filters: getSlideFilterConfig(),
+    });
   }
 
   async resolveDeckSlideEntry(entry: DeckSlideEntry): Promise<SlideNode[]> {
-    // Special case: a single whole-page part expands into all slides of that page
-    if (entry.parts.length === 1 && entry.parts[0].kind === 'page' && entry.parts[0].pageName) {
-      const pageSlides = await this.fetchPageSlides(entry.parts[0].pageName);
-      if (pageSlides.length === 1) {
-        pageSlides[0] = {
-          ...pageSlides[0],
-          id: entry.id,
-          title: entry.title || pageSlides[0].title,
-          notes: entry.notes || pageSlides[0].notes,
-          layout: entry.layout ?? pageSlides[0].layout,
-        };
-      } else {
-        for (let i = 0; i < pageSlides.length; i++) {
-          const s = pageSlides[i];
-          s.id = i === 0 ? entry.id : `${entry.id}-${i}`;
-          if (entry.layout && !s.layout) {
-            s.layout = entry.layout;
-          }
-        }
-        if (entry.notes?.trim() && pageSlides[0]) {
-          pageSlides[0].notes = pageSlides[0].notes
-            ? `${entry.notes.trim()}\n${pageSlides[0].notes}`
-            : entry.notes.trim();
+    // Pure whole-page entry (one or more whole-page parts): expand all slides of every referenced page live
+    if (
+      entry.parts.length >= 1 &&
+      entry.parts.every((p) => p.kind === 'page' && Boolean(p.pageName))
+    ) {
+      const allPageSlides: SlideNode[] = [];
+      for (const part of entry.parts) {
+        const pageName = part.pageName!;
+        const sub = await this.fetchPageSlides(pageName);
+        allPageSlides.push(...sub);
+      }
+
+      if (entry.parts.length === 1 && allPageSlides.length === 1) {
+        const single = allPageSlides[0];
+        const partPageName = entry.parts[0].pageName!.trim();
+        const entryTitle = entry.title.trim();
+        const hasCustomTitle =
+          Boolean(entryTitle) && entryTitle.toLowerCase() !== partPageName.toLowerCase();
+        const resolvedTitle = hasCustomTitle
+          ? entryTitle
+          : single.explicitTitle && single.title
+            ? single.title
+            : entryTitle || single.title;
+        const mergedNotes = [entry.notes?.trim(), single.notes?.trim()]
+          .filter(Boolean)
+          .join('\n') || undefined;
+        return [
+          {
+            ...single,
+            id: entry.id,
+            title: resolvedTitle,
+            notes: mergedNotes,
+            layout: entry.layout ?? single.layout,
+          },
+        ];
+      }
+
+      for (let i = 0; i < allPageSlides.length; i++) {
+        const s = allPageSlides[i];
+        s.id = i === 0 ? entry.id : `${entry.id}-${i}`;
+        if (entry.layout && !s.layout) {
+          s.layout = entry.layout;
         }
       }
-      return pageSlides;
+      if (entry.parts.length === 1 && allPageSlides[0]) {
+        const partPageName = entry.parts[0].pageName!.trim();
+        const entryTitle = entry.title.trim();
+        if (
+          entryTitle &&
+          entryTitle.toLowerCase() !== partPageName.toLowerCase() &&
+          !allPageSlides[0].explicitTitle
+        ) {
+          allPageSlides[0].title = entryTitle;
+        }
+      }
+      if (entry.notes?.trim() && allPageSlides[0]) {
+        allPageSlides[0].notes = allPageSlides[0].notes
+          ? `${entry.notes.trim()}\n${allPageSlides[0].notes}`
+          : entry.notes.trim();
+      }
+      return allPageSlides;
     }
 
     // Composite slide built from selected blocks, page parts, and/or custom markdown
@@ -279,7 +463,8 @@ export class LogseqService {
     let sourceUuid: string | undefined;
     let sourcePage: string | undefined;
 
-    for (const part of entry.parts) {
+    for (let partIdx = 0; partIdx < entry.parts.length; partIdx++) {
+      const part = entry.parts[partIdx];
       if (part.kind === 'custom' && part.customMarkdown?.trim()) {
         bodyBlocks.push({
           content: part.customMarkdown.trim(),
@@ -291,9 +476,10 @@ export class LogseqService {
           sourcePage = part.pageName;
         }
         try {
-          const raw = (await logseq.Editor.getBlock(part.blockUuid, {
+          const rawFetched = await logseq.Editor.getBlock(part.blockUuid, {
             includeChildren: true,
-          })) as LogseqBlockNode | null;
+          });
+          const [raw] = rawFetched ? await this.hydrateBlockTree([rawFetched]) : [];
           if (!raw) {
             bodyBlocks.push({
               content: `> ⚠️ Missing block: **${part.label}** (\`${part.blockUuid.slice(0, 8)}\`)`,
@@ -304,30 +490,44 @@ export class LogseqService {
           const blockVisited = new Set<string>([`block:${part.blockUuid}`]);
           const [resolved] = await this.resolveEmbedsInBlocks([raw], blockVisited, 0);
           if (resolved) {
-            const { clean } = stripBlockProperties(resolved.content || '');
-            const lines = clean.split('\n');
+            const filters = getSlideFilterConfig();
+            const { clean, properties } = stripBlockProperties(resolved.content || '');
+            const cleanedText = applySlideContentFilters(cleanSlideTag(clean), filters);
+            const lines = cleanedText.split('\n');
             const firstLine = lines[0]?.trim() ?? '';
             const restLines = lines.slice(1).join('\n').trim();
-            // If the user picked an H1 block and its title already matches slide title, lift its children directly
+            const isSlideHeader = /^#\s+/.test(firstLine) || hasSlideTag(resolved, properties);
+            const headerTitle = firstLine.replace(/^#{1,6}\s+/, '').trim();
+            // Lift children of a slide header (# H1 or #slide / slide:: true) when it's the slide's sole/first header or matches title
             if (
-              /^#\s+/.test(firstLine) &&
-              firstLine.replace(/^#\s+/, '').trim().toLowerCase() === entry.title.trim().toLowerCase()
+              isSlideHeader &&
+              (headerTitle.toLowerCase() === entry.title.trim().toLowerCase() ||
+                (partIdx === 0 && entry.parts.length === 1))
             ) {
+              const propNote =
+                (typeof resolved.properties?.slideNotes === 'string' && resolved.properties.slideNotes.trim()) ||
+                (typeof resolved.properties?.['slide-notes'] === 'string' &&
+                  String(resolved.properties['slide-notes']).trim()) ||
+                properties['slide-notes'];
+              if (propNote) extractedNotes.push(propNote);
+
               if (restLines) {
-                bodyBlocks.push({ uuid: resolved.uuid, content: restLines, children: [] });
+                bodyBlocks.push({ content: restLines, children: [] });
               }
               for (const c of resolved.children ?? []) {
                 const { clean: childClean, properties: childProps } = stripBlockProperties(c.content || '');
-                const childFirst = childClean.split('\n')[0]?.trim() ?? '';
+                const childFirst = applySlideContentFilters(cleanSlideTag(childClean), filters)
+                  .split('\n')[0]
+                  ?.trim() ?? '';
                 if (isDividerBlock(c.content || '') || /^#\s+/.test(childFirst) || hasSlideTag(c, childProps)) {
                   break;
                 }
-                const childItem = blockNodeToSlideItem(c, extractedNotes);
-                if (childItem) bodyBlocks.push(childItem);
+                const childItems = blockNodeToSlideItems(c, extractedNotes, filters);
+                if (childItems.length > 0) bodyBlocks.push(...childItems);
               }
             } else {
-              const item = blockNodeToSlideItem(resolved, extractedNotes);
-              if (item) bodyBlocks.push(item);
+              const items = blockNodeToSlideItems(resolved, extractedNotes, filters);
+              if (items.length > 0) bodyBlocks.push(...items);
             }
           }
         } catch {
@@ -368,21 +568,41 @@ export class LogseqService {
     ]);
   }
 
+  async resolveExpandedDeckOutline(deck: PresentationDeck): Promise<{
+    slides: SlideNode[];
+    slideStartIndices: number[];
+    groups: ExpandedDeckEntryGroup[];
+  }> {
+    const slides: SlideNode[] = [];
+    const slideStartIndices: number[] = [];
+    const groups: ExpandedDeckEntryGroup[] = [];
+
+    for (let entryIndex = 0; entryIndex < deck.slides.length; entryIndex++) {
+      const entry = deck.slides[entryIndex];
+      const startIndex = slides.length;
+      slideStartIndices.push(startIndex);
+      const resolved = await this.resolveDeckSlideEntry(entry);
+      slides.push(...resolved);
+      groups.push({
+        entry,
+        entryIndex,
+        startIndex,
+        slides: resolved,
+      });
+    }
+
+    return { slides, slideStartIndices, groups };
+  }
+
   async fetchDeckSlidesWithOffsets(
     deck: PresentationDeck
   ): Promise<{ slides: SlideNode[]; slideStartIndices: number[] }> {
-    const slides: SlideNode[] = [];
-    const slideStartIndices: number[] = [];
-    for (const entry of deck.slides) {
-      slideStartIndices.push(slides.length);
-      const resolved = await this.resolveDeckSlideEntry(entry);
-      slides.push(...resolved);
-    }
+    const { slides, slideStartIndices } = await this.resolveExpandedDeckOutline(deck);
     return { slides, slideStartIndices };
   }
 
   async fetchDeckSlides(deck: PresentationDeck): Promise<SlideNode[]> {
-    const { slides } = await this.fetchDeckSlidesWithOffsets(deck);
+    const { slides } = await this.resolveExpandedDeckOutline(deck);
     return slides;
   }
 
@@ -397,7 +617,7 @@ export class LogseqService {
         const block = (await logseq.Editor.getBlock(uuid)) as any;
         if (block?.page?.id) {
           const page = (await logseq.Editor.getPage(block.page.id)) as any;
-          targetPage = page?.originalName || page?.name;
+          targetPage = extractPageName(page) ?? undefined;
         }
       }
       if (targetPage) {
@@ -486,13 +706,14 @@ export class LogseqService {
   async loadDeckFromGraphPage(
     pageName: string
   ): Promise<Omit<PresentationDeck, 'id' | 'updatedAt'> | null> {
-    let tree: LogseqBlockNode[] | null = null;
+    let tree: LogseqBlockNode[] = [];
     try {
-      tree = (await logseq.Editor.getPageBlocksTree(pageName)) as LogseqBlockNode[] | null;
+      const rawTree = await logseq.Editor.getPageBlocksTree(pageName);
+      tree = await this.hydrateBlockTree(rawTree as unknown[] | null);
     } catch {
       return null;
     }
-    if (!tree || tree.length === 0) return null;
+    if (tree.length === 0) return null;
     const deck = parseGraphPageToDeck(pageName, tree);
     // Resolve readable labels and actual source page names for embedded block parts
     for (const slide of deck.slides) {
@@ -502,12 +723,12 @@ export class LogseqService {
             const blk = (await logseq.Editor.getBlock(part.blockUuid)) as any;
             if (blk?.content) {
               const { clean } = stripBlockProperties(blk.content);
-              if (clean) part.label = makePreview(clean, detectBlockKind(clean));
+              if (clean) part.label = makePreview(clean, detectBlockKind(clean).kind);
             }
             if (blk?.page?.id) {
               const page = (await logseq.Editor.getPage(blk.page.id)) as any;
-              const resolvedName = page?.originalName || page?.name;
-              if (resolvedName) part.pageName = String(resolvedName);
+              const resolvedName = extractPageName(page);
+              if (resolvedName) part.pageName = resolvedName;
             }
           } catch {
             // Keep default label/pageName

@@ -2,11 +2,21 @@ import { marked } from 'marked';
 import katex from 'katex';
 import hljs from 'highlight.js/lib/common';
 import type { SlideBlockItem, SlideNode } from '../types';
-import { resolveAssetPath } from '../services/slideParser';
+import {
+  classifyAssetKind,
+  countStandaloneImageBlockItems,
+  parseMarkdownMediaTarget,
+  parseWikilinkMediaTarget,
+  resolveAssetPath,
+  resolveFallbackFileUrl,
+} from '../services/slideParser';
 
 let mermaidModule: any = null;
 let mermaidCounter = 0;
 let placeholderNonce = 0;
+
+let activeRenderGraphPath: string | undefined;
+let activeRenderAssetMap: ReadonlyMap<string, string> | undefined;
 
 export function escapeHtml(text: string): string {
   return text
@@ -17,14 +27,75 @@ export function escapeHtml(text: string): string {
     .replace(/'/g, '&#39;');
 }
 
-function isSafeUrl(url: string): boolean {
+export function isSafeUrl(url: string): boolean {
   const cleaned = url.replace(/[\u0000-\u0020]+/g, '').trim().toLowerCase();
   if (!cleaned) return false;
   if (/^(?:javascript|vbscript):/.test(cleaned)) return false;
-  if (cleaned.startsWith('data:') && !/^data:image\/(?:png|jpe?g|gif|webp|avif|bmp|ico);/i.test(cleaned)) {
+  if (
+    cleaned.startsWith('data:') &&
+    !/^data:(?:image\/(?:png|jpe?g|gif|webp|avif|bmp|ico|svg\+xml)|video\/(?:mp4|webm|ogg)|audio\/(?:mpeg|mp3|wav|ogg|aac|mp4|flac)|application\/pdf);/i.test(
+      cleaned
+    )
+  ) {
     return false;
   }
   return true;
+}
+
+function buildMediaHtml(opts: {
+  rawPath: string;
+  alt?: string;
+  title?: string | null;
+  widthPx?: number;
+  heightPx?: number;
+  isWikilink?: boolean;
+  graphPath?: string;
+  assetUrlMap?: ReadonlyMap<string, string>;
+}): { isBlock: boolean; html: string } | null {
+  const resolved = resolveAssetPath(
+    opts.rawPath,
+    opts.graphPath,
+    opts.assetUrlMap,
+    Boolean(opts.isWikilink)
+  );
+  if (!resolved || !isSafeUrl(resolved)) return null;
+
+  const fallback = resolveFallbackFileUrl(opts.rawPath, opts.graphPath, Boolean(opts.isWikilink));
+  const fallbackAttr =
+    fallback && fallback !== resolved && isSafeUrl(fallback)
+      ? ` data-fallback-src="${escapeHtml(fallback)}"`
+      : '';
+  const titleAttr = opts.title ? ` title="${escapeHtml(opts.title)}"` : '';
+  const styles: string[] = [];
+  if (opts.heightPx && opts.heightPx > 0) styles.push(`height:${opts.heightPx}px`);
+  if (opts.widthPx && opts.widthPx > 0) styles.push(`width:${opts.widthPx}px`);
+  const styleAttr = styles.length ? ` style="${styles.join(';')}"` : '';
+
+  const kind = classifyAssetKind(opts.rawPath, 'image');
+  if (kind === 'video') {
+    return {
+      isBlock: true,
+      html: `<div class="lsp-video"><video controls preload="metadata" src="${escapeHtml(resolved)}"${fallbackAttr}${styleAttr}></video></div>`,
+    };
+  }
+  if (kind === 'audio') {
+    return {
+      isBlock: true,
+      html: `<div class="lsp-audio"><audio controls preload="metadata" src="${escapeHtml(resolved)}"${fallbackAttr}></audio></div>`,
+    };
+  }
+  if (kind === 'pdf') {
+    const label = opts.alt || opts.title || opts.rawPath.split(/[\\/]/).pop() || 'PDF Document';
+    return {
+      isBlock: true,
+      html: `<div class="lsp-pdf-embed"><iframe src="${escapeHtml(resolved)}" title="${escapeHtml(label)}"${styleAttr}></iframe></div>`,
+    };
+  }
+
+  return {
+    isBlock: false,
+    html: `<img src="${escapeHtml(resolved)}"${fallbackAttr} alt="${escapeHtml(opts.alt || '')}" class="lsp-img"${titleAttr}${styleAttr} />`,
+  };
 }
 
 marked.use({
@@ -44,11 +115,16 @@ marked.use({
       return `<a href="${escapeHtml(href)}"${titleAttr}${targetAttr}>${label}</a>`;
     },
     image({ href, title, text }: { href: string; title?: string | null; text: string }) {
-      if (!href || !isSafeUrl(href)) {
-        return escapeHtml(text || '');
-      }
-      const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
-      return `<img src="${escapeHtml(href)}" alt="${escapeHtml(text || '')}" class="lsp-img"${titleAttr} />`;
+      if (!href) return escapeHtml(text || '');
+      const rendered = buildMediaHtml({
+        rawPath: href,
+        alt: text || '',
+        title,
+        graphPath: activeRenderGraphPath,
+        assetUrlMap: activeRenderAssetMap,
+      });
+      if (!rendered) return escapeHtml(text || '');
+      return rendered.html;
     },
     code({ text, lang }: { text: string; lang?: string }) {
       const language = (lang || '').trim().split(/\s+/)[0];
@@ -105,42 +181,121 @@ function renderMath(
   return out;
 }
 
+function readHtmlAttr(attrs: string, name: string): string | undefined {
+  const re = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>"']+))`, 'i');
+  const m = attrs.match(re);
+  return m ? (m[1] ?? m[2] ?? m[3]) : undefined;
+}
+
 function preprocessLogseqSyntax(
   raw: string,
   graphPath: string | undefined,
+  assetUrlMap: ReadonlyMap<string, string> | undefined,
   addInline: (html: string) => string,
-  addBlock: (html: string) => string
+  addBlock: (html: string) => string,
+  hideAllTags = false
 ): string {
   let text = raw;
 
-  // Handle Logseq image attributes: ![alt](path){:height 200, :width 300}
+  const emitMedia = (rendered: { isBlock: boolean; html: string } | null, fallbackAlt = ''): string => {
+    if (!rendered) return escapeHtml(fallbackAlt);
+    return rendered.isBlock ? `\n\n${addBlock(rendered.html)}\n\n` : addInline(rendered.html);
+  };
+
+  // Safe raw HTML <img ...> tags (reject any tag containing inline on*= event handlers)
+  text = text.replace(/<img\b([^>]*)>/gi, (full, attrStr: string) => {
+    if (/\bon[a-z]+\s*=/i.test(attrStr)) {
+      return full;
+    }
+    const src = readHtmlAttr(attrStr, 'src');
+    if (!src) return full;
+    const alt = readHtmlAttr(attrStr, 'alt') ?? '';
+    const title = readHtmlAttr(attrStr, 'title');
+    const widthRaw = readHtmlAttr(attrStr, 'width');
+    const heightRaw = readHtmlAttr(attrStr, 'height');
+    const widthPx = widthRaw && /^\d+$/.test(widthRaw) ? Number(widthRaw) : undefined;
+    const heightPx = heightRaw && /^\d+$/.test(heightRaw) ? Number(heightRaw) : undefined;
+    const rendered = buildMediaHtml({
+      rawPath: src,
+      alt,
+      title,
+      widthPx,
+      heightPx,
+      graphPath,
+      assetUrlMap,
+    });
+    return rendered ? emitMedia(rendered, alt) : full;
+  });
+
+  // Handle Logseq media with attributes: ![alt](path){:height 200, :width 300}
   text = text.replace(
-    /!\[([^\]]*)\]\(((?:[^()\n]|\([^()\n]*\))+)\)\{([^}\n]+)\}/g,
-    (_, alt, url, attrs) => {
-      const resolved = resolveAssetPath(url, graphPath);
-      if (!isSafeUrl(resolved)) return escapeHtml(alt);
+    /!\[((?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]\(((?:[^()\n]|\([^()\n]*\))+)\)\{([^}\n]+)\}/g,
+    (_, alt: string, rawTarget: string, attrs: string) => {
+      const { url, title } = parseMarkdownMediaTarget(rawTarget);
       const heightMatch = attrs.match(/:height\s+(\d+)/);
       const widthMatch = attrs.match(/:width\s+(\d+)/);
-      const styles: string[] = [];
-      if (heightMatch) styles.push(`height:${heightMatch[1]}px`);
-      if (widthMatch) styles.push(`width:${widthMatch[1]}px`);
-      const styleAttr = styles.length ? ` style="${styles.join(';')}"` : '';
-      return addInline(
-        `<img src="${escapeHtml(resolved)}" alt="${escapeHtml(alt)}" class="lsp-img"${styleAttr} />`
+      return emitMedia(
+        buildMediaHtml({
+          rawPath: url,
+          alt,
+          title,
+          heightPx: heightMatch ? Number(heightMatch[1]) : undefined,
+          widthPx: widthMatch ? Number(widthMatch[1]) : undefined,
+          graphPath,
+          assetUrlMap,
+        }),
+        alt
       );
     }
   );
 
-  // Standard markdown images ![alt](path)
-  text = text.replace(/!\[([^\]]*)\]\(((?:[^()\n]|\([^()\n]*\))+)\)/g, (_, alt, url) => {
-    const resolved = resolveAssetPath(url, graphPath);
-    if (!isSafeUrl(resolved)) return escapeHtml(alt);
-    return addInline(`<img src="${escapeHtml(resolved)}" alt="${escapeHtml(alt)}" class="lsp-img" />`);
+  // Standard markdown media ![alt](path) (images, dragged .mp4/.mp3/.pdf, <angle paths>, "titles")
+  text = text.replace(
+    /!\[((?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]\(((?:[^()\n]|\([^()\n]*\))+)\)/g,
+    (_, alt: string, rawTarget: string) => {
+      const { url, title } = parseMarkdownMediaTarget(rawTarget);
+      return emitMedia(
+        buildMediaHtml({
+          rawPath: url,
+          alt,
+          title,
+          graphPath,
+          assetUrlMap,
+        }),
+        alt
+      );
+    }
+  );
+
+  // Wikilink media embeds ![[image.png]] or ![[../assets/image.png|400]]
+  text = text.replace(/!\[\[([^\]]+)\]\]/g, (_, inner: string) => {
+    const { rawPath, label, widthPx } = parseWikilinkMediaTarget(inner);
+    return emitMedia(
+      buildMediaHtml({
+        rawPath,
+        alt: label || rawPath.split(/[\\/]/).pop() || '',
+        widthPx,
+        isWikilink: true,
+        graphPath,
+        assetUrlMap,
+      }),
+      label || rawPath
+    );
   });
 
-  // Video embeds {{video url}} or {{youtube url}}
-  text = text.replace(/\{\{(?:video|youtube)\s+([^}]+)\}\}/gi, (_, url) => {
+  // Video & PDF embeds {{video url}}, {{youtube url}}, {{pdf url}}
+  text = text.replace(/\{\{(video|youtube|pdf)\s+([^}]+)\}\}/gi, (_, macroKind: string, url: string) => {
     const cleanUrl = url.trim();
+    if (macroKind.toLowerCase() === 'pdf') {
+      return emitMedia(
+        buildMediaHtml({
+          rawPath: cleanUrl.endsWith('.pdf') ? cleanUrl : cleanUrl,
+          alt: cleanUrl.split(/[\\/]/).pop() || 'PDF',
+          graphPath,
+          assetUrlMap,
+        })
+      );
+    }
     const ytMatch = cleanUrl.match(
       /(?:youtube(?:-nocookie)?\.com\/(?:watch\?(?:[^#\s]*&)?v=|embed\/|shorts\/)|youtu\.be\/)([a-zA-Z0-9_-]{6,})/
     );
@@ -149,10 +304,15 @@ function preprocessLogseqSyntax(
         `<div class="lsp-video"><iframe src="https://www.youtube.com/embed/${ytMatch[1]}" referrerpolicy="strict-origin-when-cross-origin" frameborder="0" allowfullscreen></iframe></div>`
       )}\n\n`;
     }
-    const resolved = resolveAssetPath(cleanUrl, graphPath);
+    const resolved = resolveAssetPath(cleanUrl, graphPath, assetUrlMap);
     if (!isSafeUrl(resolved)) return '';
+    const fallback = resolveFallbackFileUrl(cleanUrl, graphPath);
+    const fallbackAttr =
+      fallback && fallback !== resolved && isSafeUrl(fallback)
+        ? ` data-fallback-src="${escapeHtml(fallback)}"`
+        : '';
     return `\n\n${addBlock(
-      `<div class="lsp-video"><video controls src="${escapeHtml(resolved)}"></video></div>`
+      `<div class="lsp-video"><video controls preload="metadata" src="${escapeHtml(resolved)}"${fallbackAttr}></video></div>`
     )}\n\n`;
   });
 
@@ -168,24 +328,60 @@ function preprocessLogseqSyntax(
     (_, a, b) => addInline(`<mark class="lsp-mark">${escapeHtml(a ?? b)}</mark>`)
   );
 
-  // Page references [[Page]]
-  text = text.replace(/\[\[([^\]]+)\]\]/g, (_, page) => {
-    const safe = escapeHtml(page);
+  // Multi-word tags #[[multi word tag]] (handle before [[Page]] references)
+  text = text.replace(/(^|\s)#\[\[([^\]]+)\]\]/g, (_, pre: string, tag: string) => {
+    if (hideAllTags) return pre;
+    return `${pre}${addInline(`<span class="lsp-tag">#${escapeHtml(tag)}</span>`)}`;
+  });
+
+  // Org / bracket media links [[../assets/foo.png]] or [[file:../assets/doc.pdf]] before page refs
+  text = text.replace(/\[\[([^\]]+)\]\]/g, (_, inner: string) => {
+    const trimmedInner = inner.trim();
+    const hasFileScheme = /^file:(?!\/\/)/i.test(trimmedInner);
+    const { rawPath, label, widthPx } = parseWikilinkMediaTarget(trimmedInner);
+    const mediaKind = classifyAssetKind(rawPath, null);
+    if (
+      rawPath &&
+      mediaKind &&
+      (hasFileScheme || /[\\/]/.test(rawPath) || /^assets\b/i.test(rawPath))
+    ) {
+      const rendered = buildMediaHtml({
+        rawPath,
+        alt: label || rawPath.split(/[\\/]/).pop() || '',
+        widthPx,
+        graphPath,
+        assetUrlMap,
+      });
+      if (rendered) {
+        return emitMedia(rendered, label || rawPath);
+      }
+    }
+    const safe = escapeHtml(inner);
     return addInline(`<span class="lsp-page-ref" data-page-ref="${safe}">${safe}</span>`);
   });
 
   // Tags #tag (only when preceded by start/whitespace, never markdown headings, pure numbers, or hex colors)
-  text = text.replace(/(^|\s)#([a-zA-Z0-9_/-]+)/g, (match, pre, tag) => {
+  text = text.replace(/(^|\s)#([a-zA-Z0-9_/-]+)/g, (match, pre: string, tag: string) => {
     if (/^\d+$/.test(tag) || /^(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(tag)) {
       return match;
     }
+    if (hideAllTags) return pre;
     return `${pre}${addInline(`<span class="lsp-tag">#${escapeHtml(tag)}</span>`)}`;
   });
+
+  if (hideAllTags) {
+    text = text.replace(/[ \t]{2,}/g, ' ').replace(/[ \t]+$/gm, '');
+  }
 
   return text;
 }
 
-export function renderMarkdownText(raw: string, graphPath?: string): string {
+export function renderMarkdownText(
+  raw: string,
+  graphPath?: string,
+  assetUrlMap?: ReadonlyMap<string, string>,
+  hideAllTags = false
+): string {
   const nonce = ++placeholderNonce;
   const mermaidBlocks: string[] = [];
   const codeBlocks: string[] = [];
@@ -227,7 +423,7 @@ export function renderMarkdownText(raw: string, graphPath?: string): string {
 
   // 4. Render math before Logseq syntax so LaTeX is not mangled by ==, ^^, #, [[...]]
   text = renderMath(text, addInline, addBlock);
-  text = preprocessLogseqSyntax(text, graphPath, addInline, addBlock);
+  text = preprocessLogseqSyntax(text, graphPath, assetUrlMap, addInline, addBlock, hideAllTags);
 
   // 5. Restore protected code blocks before marked parses markdown (function replacer avoids $ patterns)
   codeBlocks.forEach((block, idx) => {
@@ -237,7 +433,17 @@ export function renderMarkdownText(raw: string, graphPath?: string): string {
     text = text.replace(`@@LSP${nonce}_INLINECODE_${idx}@@`, () => code);
   });
 
-  let html = marked.parse(text) as string;
+  const prevGraphPath = activeRenderGraphPath;
+  const prevAssetMap = activeRenderAssetMap;
+  activeRenderGraphPath = graphPath;
+  activeRenderAssetMap = assetUrlMap;
+  let html: string;
+  try {
+    html = marked.parse(text) as string;
+  } finally {
+    activeRenderGraphPath = prevGraphPath;
+    activeRenderAssetMap = prevAssetMap;
+  }
 
   // 6. Restore trusted generated HTML & mermaid blocks after marked sanitizes raw HTML
   safeBlock.forEach((snippet, idx) => {
@@ -270,48 +476,102 @@ function isStandaloneRichBlock(content: string): boolean {
   if (!trimmed) return false;
   if (/^```/.test(trimmed)) return true; // code or mermaid
   if (/^\|.+\|\s*\n\s*\|[-:| ]+\|/.test(trimmed)) return true; // markdown table
-  if (/^!\[[^\]]*\]\((?:[^()\n]|\([^()\n]*\))+\)(?:\{[^}\n]+\})?$/.test(trimmed)) return true; // standalone image
+  if (countStandaloneImageBlockItems(trimmed) > 0) return true; // standalone image(s)
+  if (
+    /^!\[((?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]\(((?:[^()\n]|\([^()\n]*\))+)\)(?:\{[^}\n]+\})?$/.test(
+      trimmed
+    )
+  ) {
+    return true; // standalone markdown media (video/audio/pdf)
+  }
+  if (/^!\[\[[^\]]+\]\]$/.test(trimmed)) return true; // standalone wikilink media
   if (/^\$\$[\s\S]+\$\$$/.test(trimmed)) return true; // display math
-  if (/^\{\{(?:video|youtube)\s+[^}]+\}\}$/i.test(trimmed)) return true; // video embed
+  if (/^\{\{(?:video|youtube|pdf)\s+[^}]+\}\}$/i.test(trimmed)) return true; // video/pdf embed
   if (/^>/.test(trimmed)) return true; // blockquote
   return false;
 }
 
-function renderNestedBullets(blocks: SlideBlockItem[], graphPath?: string): string {
+function renderNestedBullets(
+  blocks: SlideBlockItem[],
+  graphPath?: string,
+  assetUrlMap?: ReadonlyMap<string, string>,
+  hideAllTags = false
+): string {
   if (blocks.length === 0) return '';
   const items = blocks
     .map((block) => {
-      const contentHtml = renderMarkdownText(block.content, graphPath);
-      const childrenHtml = renderNestedBullets(block.children, graphPath);
+      const contentHtml = renderMarkdownText(block.content, graphPath, assetUrlMap, hideAllTags);
+      const childrenHtml = renderNestedBullets(block.children, graphPath, assetUrlMap, hideAllTags);
       return `<li class="lsp-bullet-item"><div class="lsp-bullet-content">${contentHtml}</div>${childrenHtml}</li>`;
     })
     .join('');
   return `<ul class="lsp-bullet-list">${items}</ul>`;
 }
 
-function renderBodyBlocks(blocks: SlideBlockItem[], graphPath?: string): string {
+function renderBodyBlocks(
+  blocks: SlideBlockItem[],
+  graphPath?: string,
+  assetUrlMap?: ReadonlyMap<string, string>,
+  hideAllTags = false
+): string {
   if (blocks.length === 0) return '';
 
   const parts: string[] = [];
   let bulletBuffer: SlideBlockItem[] = [];
+  let imageGridBuffer: string[] = [];
 
   const flushBullets = () => {
     if (bulletBuffer.length === 0) return;
-    parts.push(renderNestedBullets(bulletBuffer, graphPath));
+    parts.push(renderNestedBullets(bulletBuffer, graphPath, assetUrlMap, hideAllTags));
     bulletBuffer = [];
   };
 
+  const flushImageGrid = () => {
+    if (imageGridBuffer.length === 0) return;
+    if (imageGridBuffer.length === 1) {
+      parts.push(`<div class="lsp-rich-block lsp-image-single">${imageGridBuffer[0]}</div>`);
+    } else {
+      const cols = imageGridBuffer.length === 2 || imageGridBuffer.length === 4 ? 2 : 3;
+      const cells = imageGridBuffer
+        .map((imgHtml) => `<div class="lsp-image-cell">${imgHtml}</div>`)
+        .join('');
+      parts.push(`<div class="lsp-rich-block lsp-image-grid lsp-image-grid-${cols}">${cells}</div>`);
+    }
+    imageGridBuffer = [];
+  };
+
   for (const block of blocks) {
+    const standaloneImgCount =
+      block.children.length === 0 ? countStandaloneImageBlockItems(block.content) : 0;
+    if (standaloneImgCount > 0) {
+      flushBullets();
+      const lines = block.content
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      for (const line of lines) {
+        const renderedLine = renderMarkdownText(line, graphPath, assetUrlMap, hideAllTags).replace(
+          /^<p>|<\/p>\s*$/g,
+          ''
+        );
+        imageGridBuffer.push(renderedLine);
+      }
+      continue;
+    }
+
     const headingMatch = isHeadingBlock(block.content);
     if (headingMatch) {
       flushBullets();
+      flushImageGrid();
       const level = Math.min(6, headingMatch[1].length);
-      const headingText = renderMarkdownText(headingMatch[2], graphPath).replace(
-        /^<p>|<\/p>\s*$/g,
-        ''
-      );
+      const headingText = renderMarkdownText(
+        headingMatch[2],
+        graphPath,
+        assetUrlMap,
+        hideAllTags
+      ).replace(/^<p>|<\/p>\s*$/g, '');
       const cls = level === 2 ? 'lsp-subtitle' : 'lsp-subsubtitle';
-      const childrenHtml = renderBodyBlocks(block.children, graphPath);
+      const childrenHtml = renderBodyBlocks(block.children, graphPath, assetUrlMap, hideAllTags);
       parts.push(
         `<div class="lsp-section"><h${level} class="${cls}">${headingText}</h${level}>${childrenHtml}</div>`
       );
@@ -320,20 +580,28 @@ function renderBodyBlocks(blocks: SlideBlockItem[], graphPath?: string): string 
 
     if (isStandaloneRichBlock(block.content)) {
       flushBullets();
-      const richHtml = renderMarkdownText(block.content, graphPath);
-      const childrenHtml = renderBodyBlocks(block.children, graphPath);
+      flushImageGrid();
+      const richHtml = renderMarkdownText(block.content, graphPath, assetUrlMap, hideAllTags);
+      const childrenHtml = renderBodyBlocks(block.children, graphPath, assetUrlMap, hideAllTags);
       parts.push(`<div class="lsp-rich-block">${richHtml}${childrenHtml}</div>`);
       continue;
     }
 
+    flushImageGrid();
     bulletBuffer.push(block);
   }
 
   flushBullets();
+  flushImageGrid();
   return parts.join('\n');
 }
 
-function renderTwoColumnBody(blocks: SlideBlockItem[], graphPath?: string): string {
+function renderTwoColumnBody(
+  blocks: SlideBlockItem[],
+  graphPath?: string,
+  assetUrlMap?: ReadonlyMap<string, string>,
+  hideAllTags = false
+): string {
   const rich: SlideBlockItem[] = [];
   const text: SlideBlockItem[] = [];
   for (const b of blocks) {
@@ -352,8 +620,8 @@ function renderTwoColumnBody(blocks: SlideBlockItem[], graphPath?: string): stri
   }
   return `
     <div class="lsp-columns">
-      <div class="lsp-col">${renderBodyBlocks(leftBlocks, graphPath)}</div>
-      <div class="lsp-col">${renderBodyBlocks(rightBlocks, graphPath)}</div>
+      <div class="lsp-col">${renderBodyBlocks(leftBlocks, graphPath, assetUrlMap, hideAllTags)}</div>
+      <div class="lsp-col">${renderBodyBlocks(rightBlocks, graphPath, assetUrlMap, hideAllTags)}</div>
     </div>
   `;
 }
@@ -362,6 +630,8 @@ export interface SlideRenderMeta {
   deckTitle?: string;
   slideIndex?: number;
   slideTotal?: number;
+  assetUrlMap?: ReadonlyMap<string, string>;
+  hideAllTags?: boolean;
 }
 
 export function renderSlideHtml(
@@ -369,7 +639,9 @@ export function renderSlideHtml(
   graphPath?: string,
   meta?: SlideRenderMeta
 ): string {
-  const titleHtml = renderMarkdownText(slide.title, graphPath).replace(
+  const assetUrlMap = meta?.assetUrlMap;
+  const hideAllTags = Boolean(meta?.hideAllTags);
+  const titleHtml = renderMarkdownText(slide.title, graphPath, assetUrlMap, hideAllTags).replace(
     /^<p>|<\/p>\s*$/g,
     ''
   );
@@ -377,8 +649,8 @@ export function renderSlideHtml(
   const layout = slide.layout ?? 'default';
   const bodyHtml =
     layout === 'two-column' && slide.bodyBlocks.length >= 2
-      ? renderTwoColumnBody(slide.bodyBlocks, graphPath)
-      : renderBodyBlocks(slide.bodyBlocks, graphPath);
+      ? renderTwoColumnBody(slide.bodyBlocks, graphPath, assetUrlMap, hideAllTags)
+      : renderBodyBlocks(slide.bodyBlocks, graphPath, assetUrlMap, hideAllTags);
 
   let footerHtml = '';
   if (layout !== 'cover' && meta && (meta.deckTitle || meta.slideTotal)) {
@@ -401,6 +673,26 @@ export function renderSlideHtml(
       ${footerHtml}
     </div>
   `;
+}
+
+export function attachAssetFallbackHandler(container: HTMLElement): void {
+  container.addEventListener(
+    'error',
+    (e) => {
+      const el = e.target;
+      if (
+        el instanceof HTMLElement &&
+        (el.tagName === 'IMG' || el.tagName === 'VIDEO' || el.tagName === 'AUDIO')
+      ) {
+        const fallback = el.dataset.fallbackSrc;
+        if (fallback && el.getAttribute('src') !== fallback) {
+          el.removeAttribute('data-fallback-src');
+          el.setAttribute('src', fallback);
+        }
+      }
+    },
+    true
+  );
 }
 
 export async function hydrateMermaidDiagrams(

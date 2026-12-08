@@ -303,6 +303,34 @@ export class DeckStore {
     await this.persist();
   }
 
+  async replaceSlideWithSlides(
+    deckId: string,
+    slideId: string,
+    replacements: Array<{
+      title: string;
+      parts: Omit<DeckContentPart, 'id'>[];
+      notes?: string;
+      layout?: SlideLayout;
+    }>
+  ): Promise<DeckSlideEntry[]> {
+    await this.load();
+    const deck = this.getDeck(deckId);
+    if (!deck || replacements.length === 0) return [];
+    const idx = deck.slides.findIndex((s) => s.id === slideId);
+    if (idx < 0) return [];
+    const created: DeckSlideEntry[] = replacements.map((r, i) => ({
+      id: makeId(),
+      title: r.title.trim() || `Slide ${idx + i + 1}`,
+      notes: r.notes,
+      layout: r.layout,
+      parts: r.parts.map((p) => ({ ...p, id: makeId() })),
+    }));
+    deck.slides.splice(idx, 1, ...created);
+    deck.updatedAt = Date.now();
+    await this.persist();
+    return created;
+  }
+
   async moveSlide(deckId: string, fromIndex: number, toIndex: number): Promise<void> {
     await this.load();
     const deck = this.getDeck(deckId);
