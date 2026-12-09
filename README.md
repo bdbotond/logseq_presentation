@@ -17,7 +17,7 @@ Convert any Logseq page into a native fullscreen slide presentation, compose mul
   - `---` or `***` blocks force a slide break (works on top-level and nested blocks).
   - **Auto-Split Long Slides**: Overflowing slides automatically break into continuation slides. Add `slide-no-split:: true` to opt out on a specific slide.
 - **Rich Logseq Content**:
-  - Markdown tables, blockquotes, highlights (`==text==`, `^^text^^`), task markers (`TODO`, `DOING`, `DONE`, etc.), tags, and clickable `[[Page]]` links.
+  - Markdown and Org-mode tables (`|---+---|`, indented tables, outer-pipe-less tables, inline `$$math$$` in cells), blockquotes, highlights (`==text==`, `^^text^^`), task markers (`TODO`, `DOING`, `DONE`, etc.), tags, and clickable `[[Page]]` links. Empty bullet points (e.g., after hiding tags) are automatically omitted.
   - Images (`![alt](path)`, `![[wikilink]]`, Org `[[../assets/...]]`, safe `<img>`, `{:height N, :width N}` sizing) with automatic 2–3 column side-by-side grids, `logseq.Assets.makeUrl` + `file://` fallback, and Base64 inlining in HTML/PDF export.
   - Video, audio, and PDF embeds (`{{video url}}`, `{{youtube url}}`, `{{pdf path}}`, or dragged `.mp4`/`.mp3`/`.pdf` assets).
   - Live block and page embeds (`{{embed ((uuid))}}`, `{{embed [[Page]]}}`, `((uuid))`).
@@ -27,7 +27,8 @@ Convert any Logseq page into a native fullscreen slide presentation, compose mul
 - **Presentation Studio**:
   - Open from **Presentations** in the left sidebar, the toolbar button, `/Presentation Studio`, or Command Palette.
   - Assemble slides from live-synced whole Logseq pages (`+ Whole Page` expands all sub-slides in the Slides list with source `[[Page]]` badges and image thumbnails, plus one-click **Unpack** into independent slides), individual blocks, and editable multiline custom markdown.
-  - Drag-and-drop reorder slides and content parts, set per-slide layouts (`Default`, `Cover`, `2 Columns`), preview 1:1 WYSIWYG typography with overflow warnings, and edit speaker notes live.
+  - **Full Two-Way Sync**: Edits made on Logseq pages update Studio and Player automatically; clicking any block in the live preview or Parts list lets you edit and save directly back to the original Logseq block (and title, notes, layout, new blocks, and block-part deletions sync back to the source page).
+  - **Flexible Slide Management**: `+ Blank` inserts a new slide right after the current slide (`+ Blank at Bottom` appends at the end), delete individual sub-slides from a whole-page entry in the left filmstrip (and restore them anytime from the inspector), drag-and-drop reorder slides and content parts, move blocks/parts **between slides** (click up/down arrows at the top/bottom of a slide's parts list to move to the previous/next slide, or drag any part onto a slide card in the left filmstrip), set per-slide layouts (`Default`, `Cover`, `2 Columns`), preview 1:1 WYSIWYG typography with overflow warnings, and edit speaker notes live.
 - **Save & Load in Your Logseq Graph**:
   - Click **Save to Graph** to write your deck to `Presentations/<Deck Title>` with `type:: presentation`, theme/ratio metadata, live `{{embed ...}}` blocks, and `sources:: [[Page A]], [[Page B]]` links so every source page links back in Graph View.
   - Saved `Presentations/*` pages automatically appear under **Saved in Graph** in the deck picker so you can reload them into Studio anytime.

@@ -3,8 +3,11 @@
   - Compose multi-page decks, live-sync pages, and filter noise
 - # Composing Decks in Studio
   - Click `+ Whole Page` to add a live-synced page: edits in Logseq update the deck automatically
+  - **Two-Way Sync**: Click any block in the live preview or Parts list to edit it directly on the original Logseq page; title, notes, layout, new blocks, and block deletions sync back too
   - Every expanded sub-slide appears in the left **Slides** list with its `[[Page]]` badge and image thumbnails
-  - Click `Unpack` anytime to convert a live page into independent, reorderable slides
+  - Delete a single sub-slide from a whole-page entry in the left list (and restore it anytime from the inspector), or click `Unpack` to convert into independent slides
+  - `+ Blank` inserts a slide right after the current one, or use `+ Blank at Bottom` to append at the end
+  - Move blocks/parts **between slides** by clicking the up/down arrows at the top/bottom of a slide's parts list (moves to the previous/next slide) or by dragging a part directly onto any slide card in the left **Slides** list
   - Click **Save to Graph** to store your deck under `Presentations/<Title>` with `[[Page]]` backlinks
 - # Clean Slides with Tag & Macro Filtering
   - This line has #reference and #card tags that are stripped by default in Plugin Settings

@@ -16,7 +16,40 @@ const PROP_LINE_RE = /^([a-zA-Z0-9_-]+)::(?:\s+(.*)|\s*)$/;
 const SLIDE_TAG_RE = /(?:^|\s)#slide\b|\[\[slide\]\]/i;
 const DIVIDER_RE = /^(?:---+|\*\*\*+)$/;
 const H1_RE = /^#\s+(.+)$/;
-export const IMAGE_MD_RE = /^!\[((?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]\(((?:[^()\n]|\([^()\n]*\))+)\)/;
+
+export function isTableSeparatorLine(line: string): boolean {
+  const t = line.trim();
+  if (!t) return false;
+  if (!/[-=]/.test(t)) return false;
+  // Standard GFM or Org-mode separator row: |---|---| , ---|--- , |---+---| , |===+===|
+  return /^\|?(?:\s*:?[-=]+:?\s*[|+])+\s*:?[-=]+:?\s*\|?$/.test(t) || /^\|\s*:?[-=]+:?\s*\|$/.test(t);
+}
+
+export function isTableHeaderCandidate(line: string): boolean {
+  const t = line.trim();
+  return Boolean(t) && t.includes('|');
+}
+
+export function hasMarkdownTable(text: string): boolean {
+  if (!text) return false;
+  const lines = text.split(/\r?\n/);
+  let inFence = false;
+  for (let i = 0; i < lines.length - 1; i++) {
+    if (/^\s*```/.test(lines[i])) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    if (isTableHeaderCandidate(lines[i]) && isTableSeparatorLine(lines[i + 1])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isBlankSlideText(text: string): boolean {
+  return text.replace(/[\s\u200B-\u200D\uFEFF]+/g, '').length === 0;
+}
 
 export type MediaKind = 'image' | 'video' | 'audio' | 'pdf';
 
@@ -328,8 +361,8 @@ export function estimateBlockWeight(block: SlideBlockItem, depth = 0): number {
     if (/^```/.test(text)) {
       const lines = text.split('\n').length;
       weight += Math.min(12, lines * 0.85 + 2);
-    } else if (/^\|.+\|\s*\n\s*\|[-:| ]+\|/.test(text)) {
-      const rows = text.split('\n').filter((l) => l.trim().startsWith('|')).length;
+    } else if (hasMarkdownTable(text)) {
+      const rows = text.split('\n').filter((l) => l.trim().includes('|')).length;
       weight += Math.min(12, rows * 1.1 + 1.5);
     } else if (standaloneImages > 0) {
       weight += computeImageGridWeight(standaloneImages);
@@ -528,24 +561,49 @@ export function cleanSlideTag(text: string): string {
   ).trim();
 }
 
-function escapeRegExp(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+interface NormalizedFilters {
+  stripRendererMacros: boolean;
+  hiddenSet: ReadonlySet<string> | null;
+  skipSet: ReadonlySet<string> | null;
 }
 
-function stripRendererMacrosOutsideFences(text: string): string {
-  return mapOutsideFences(text, (line) => {
-    const inlineCodes: string[] = [];
-    let masked = line.replace(/(`+)(?!`)(?:(?!\1)[^\n])+?(?<!`)\1(?!`)/g, (m) => {
-      const idx = inlineCodes.length;
-      inlineCodes.push(m);
-      return `\u0000IC${idx}\u0000`;
-    });
-    masked = masked.replace(/\{\{renderer\b[^}]*\}\}/gi, '');
-    inlineCodes.forEach((code, idx) => {
-      masked = masked.replace(`\u0000IC${idx}\u0000`, () => code);
-    });
-    return masked.replace(/[ \t]{2,}/g, ' ').trimEnd();
-  }).trim();
+function toTagSet(tags: string[] | undefined): ReadonlySet<string> | null {
+  if (!tags?.length) return null;
+  const set = new Set(tags.map(normalizeTagName).filter(Boolean));
+  return set.size > 0 ? set : null;
+}
+
+function normalizeFilters(filters?: SlideFilterConfig): NormalizedFilters | undefined {
+  if (!filters) return undefined;
+  return {
+    stripRendererMacros: filters.stripRendererMacros,
+    hiddenSet: toTagSet(filters.hiddenTags),
+    skipSet: toTagSet(filters.skipBlockTags),
+  };
+}
+
+function transformLineOutsideInlineCode(line: string, fn: (masked: string) => string): string {
+  const inlineCodes: string[] = [];
+  let masked = line.replace(/(`+)(?!`)(?:(?!\1)[^\n])+?(?<!`)\1(?!`)/g, (m) => {
+    const idx = inlineCodes.length;
+    inlineCodes.push(m);
+    return `\u0000IC${idx}\u0000`;
+  });
+  masked = fn(masked);
+  inlineCodes.forEach((code, idx) => {
+    masked = masked.replace(`\u0000IC${idx}\u0000`, () => code);
+  });
+  return masked.replace(/[ \t]{2,}/g, ' ').trimEnd();
+}
+
+function stripTagsFromMaskedLine(masked: string, tagSet: ReadonlySet<string>): string {
+  return masked
+    .replace(/(^|\s)#\[\[([^\]]+)\]\]/g, (full, pre: string, tag: string) =>
+      tagSet.has(normalizeTagName(tag)) ? pre : full
+    )
+    .replace(/(^|\s)#([a-zA-Z0-9_/-]+)/g, (full, pre: string, tag: string) =>
+      tagSet.has(tag.toLowerCase()) ? pre : full
+    );
 }
 
 export function hasMatchingTag(text: string, tagSet: ReadonlySet<string>): boolean {
@@ -564,39 +622,27 @@ export function hasMatchingTag(text: string, tagSet: ReadonlySet<string>): boole
 
 export function stripSpecificTags(text: string, tagSet: ReadonlySet<string>): string {
   if (tagSet.size === 0 || !text) return text;
-  const escaped = Array.from(tagSet).map(escapeRegExp).filter(Boolean);
-  if (escaped.length === 0) return text;
+  return mapOutsideFences(text, (line) =>
+    transformLineOutsideInlineCode(line, (masked) => stripTagsFromMaskedLine(masked, tagSet))
+  ).trim();
+}
 
-  return mapOutsideFences(text, (line) => {
-    const inlineCodes: string[] = [];
-    let masked = line.replace(/(`+)(?!`)(?:(?!\1)[^\n])+?(?<!`)\1(?!`)/g, (m) => {
-      const idx = inlineCodes.length;
-      inlineCodes.push(m);
-      return `\u0000IC${idx}\u0000`;
-    });
-    masked = masked.replace(/(^|\s)#\[\[([^\]]+)\]\]/g, (full, pre: string, tag: string) =>
-      tagSet.has(normalizeTagName(tag)) ? pre : full
-    );
-    masked = masked.replace(/(^|\s)#([a-zA-Z0-9_/-]+)/g, (full, pre: string, tag: string) =>
-      tagSet.has(tag.toLowerCase()) ? pre : full
-    );
-    inlineCodes.forEach((code, idx) => {
-      masked = masked.replace(`\u0000IC${idx}\u0000`, () => code);
-    });
-    return masked.replace(/[ \t]{2,}/g, ' ').trimEnd();
-  }).trim();
+function applyNormalizedFilters(text: string, filters?: NormalizedFilters): string {
+  if (!filters || !text) return text;
+  const { stripRendererMacros, hiddenSet } = filters;
+  if (!stripRendererMacros && !hiddenSet) return text;
+  return mapOutsideFences(text, (line) =>
+    transformLineOutsideInlineCode(line, (masked) => {
+      let out = stripRendererMacros ? masked.replace(/\{\{renderer\b[^}]*\}\}/gi, '') : masked;
+      if (hiddenSet) out = stripTagsFromMaskedLine(out, hiddenSet);
+      return out;
+    })
+  ).trim();
 }
 
 export function applySlideContentFilters(text: string, filters?: SlideFilterConfig): string {
   if (!filters || !text) return text;
-  let out = text;
-  if (filters.stripRendererMacros) {
-    out = stripRendererMacrosOutsideFences(out);
-  }
-  if (filters.hiddenTags.length > 0) {
-    out = stripSpecificTags(out, new Set(filters.hiddenTags.map(normalizeTagName).filter(Boolean)));
-  }
-  return out.trim();
+  return applyNormalizedFilters(text, normalizeFilters(filters));
 }
 
 export function isNoteText(clean: string): boolean {
@@ -619,16 +665,13 @@ function collectNoteChildren(children: LogseqBlockNode[] | undefined, notesOut: 
   }
 }
 
-export function toSlideBlockItems(
+function toSlideBlockItemsNormalized(
   block: LogseqBlockNode,
   notesOut: string[],
-  filters?: SlideFilterConfig
+  filters?: NormalizedFilters
 ): SlideBlockItem[] {
   const { clean, properties } = stripBlockProperties(block.content || '');
-  const skipSet = filters?.skipBlockTags?.length
-    ? new Set(filters.skipBlockTags.map(normalizeTagName).filter(Boolean))
-    : null;
-  if (skipSet && hasMatchingTag(clean, skipSet)) {
+  if (filters?.skipSet && hasMatchingTag(clean, filters.skipSet)) {
     return [];
   }
 
@@ -637,7 +680,7 @@ export function toSlideBlockItems(
     notesOut.push(propNote);
   }
 
-  const cleanedText = applySlideContentFilters(cleanSlideTag(clean), filters);
+  const cleanedText = applyNormalizedFilters(cleanSlideTag(clean), filters);
   if (isNoteText(cleanedText)) {
     const note = extractNoteText(cleanedText);
     if (note) notesOut.push(note);
@@ -645,13 +688,15 @@ export function toSlideBlockItems(
     return [];
   }
 
-  const children = (block.children ?? []).flatMap((c) => toSlideBlockItems(c, notesOut, filters));
+  const children = (block.children ?? []).flatMap((c) =>
+    toSlideBlockItemsNormalized(c, notesOut, filters)
+  );
 
-  // If stripping {{renderer ...}} or tags emptied the parent block, lift its children (e.g. Mermaid diagram) cleanly
-  if (!cleanedText && children.length > 0) {
+  // If stripping {{renderer ...}}, tags, or invisible whitespace emptied the parent block, lift its children cleanly
+  if (isBlankSlideText(cleanedText) && children.length > 0) {
     return children;
   }
-  if (!cleanedText && children.length === 0) return [];
+  if (isBlankSlideText(cleanedText) && children.length === 0) return [];
 
   return [
     {
@@ -663,13 +708,12 @@ export function toSlideBlockItems(
   ];
 }
 
-export function toSlideBlockItem(
+export function toSlideBlockItems(
   block: LogseqBlockNode,
   notesOut: string[],
   filters?: SlideFilterConfig
-): SlideBlockItem | null {
-  const items = toSlideBlockItems(block, notesOut, filters);
-  return items[0] ?? null;
+): SlideBlockItem[] {
+  return toSlideBlockItemsNormalized(block, notesOut, normalizeFilters(filters));
 }
 
 function appendNotes(slide: SlideNode, notes: string[]): void {
@@ -681,13 +725,11 @@ function processBlockList(
   blocks: LogseqBlockNode[],
   slides: SlideNode[],
   pageName?: string,
-  filters?: SlideFilterConfig
+  filters?: NormalizedFilters
 ): boolean {
   let currentSlide: SlideNode | null = slides.length > 0 ? slides[slides.length - 1] : null;
   let forceNewSlide = false;
-  const skipSet = filters?.skipBlockTags?.length
-    ? new Set(filters.skipBlockTags.map(normalizeTagName).filter(Boolean))
-    : null;
+  const skipSet = filters?.skipSet ?? null;
 
   const startSlide = (title: string, uuid?: string): SlideNode => {
     const slide: SlideNode = {
@@ -713,7 +755,7 @@ function processBlockList(
     if (skipSet && hasMatchingTag(clean, skipSet)) {
       continue;
     }
-    const cleanedText = applySlideContentFilters(cleanSlideTag(clean), filters);
+    const cleanedText = applyNormalizedFilters(cleanSlideTag(clean), filters);
 
     // Skip empty property-only page header blocks
     if (!cleanedText && (!block.children || block.children.length === 0)) {
@@ -756,7 +798,7 @@ function processBlockList(
         if (skipSet && hasMatchingTag(childClean, skipSet)) {
           continue;
         }
-        const childFirst = applySlideContentFilters(cleanSlideTag(childClean), filters)
+        const childFirst = applyNormalizedFilters(cleanSlideTag(childClean), filters)
           .split('\n')[0]
           ?.trim() ?? '';
         if (isDividerBlock(child.content || '') || H1_RE.test(childFirst) || hasSlideTag(child, childProps)) {
@@ -766,7 +808,7 @@ function processBlockList(
           notes.length = 0;
           break;
         }
-        const items = toSlideBlockItems(child, notes, filters);
+        const items = toSlideBlockItemsNormalized(child, notes, filters);
         if (items.length > 0) slide.bodyBlocks.push(...items);
       }
 
@@ -776,7 +818,7 @@ function processBlockList(
 
     // Case 2: Regular block (including `## Subtitle`, paragraphs, tables, images, etc.)
     const notes: string[] = [];
-    const items = toSlideBlockItems(block, notes, filters);
+    const items = toSlideBlockItemsNormalized(block, notes, filters);
     if (items.length === 0 && notes.length === 0) {
       continue;
     }
@@ -811,7 +853,7 @@ export function parseBlocksToSlides(
   options?: { autoSplit?: boolean; maxWeight?: number; filters?: SlideFilterConfig }
 ): SlideNode[] {
   const slides: SlideNode[] = [];
-  processBlockList(blocks, slides, pageName, options?.filters);
+  processBlockList(blocks, slides, pageName, normalizeFilters(options?.filters));
 
   if (slides.length === 0 && pageName) {
     slides.push({
@@ -894,6 +936,9 @@ export function buildDeckGraphBlocks(deck: PresentationDeck): GraphBlockSpec[] {
     }
     if (slide.notes?.trim()) {
       slideLines.push(`slide-notes:: ${slide.notes.trim().replace(/\r?\n+/g, ' ')}`);
+    }
+    if (slide.excludedSlideKeys?.length) {
+      slideLines.push(`slide-excluded:: ${slide.excludedSlideKeys.join(', ')}`);
     }
     if (slidePages.length > 0) {
       slideLines.push(`source:: ${slidePages.map((p) => `[[${p}]]`).join(', ')}`);
@@ -1012,12 +1057,23 @@ export function parseGraphPageToDeck(
       });
     }
 
+    const excludedRaw =
+      properties['slide-excluded'] ||
+      String(getRawProp(blk.properties, 'slide-excluded', 'slideExcluded') ?? '').trim();
+    const excludedSlideKeys = excludedRaw
+      ? excludedRaw
+          .split(',')
+          .map((k) => k.trim())
+          .filter(Boolean)
+      : undefined;
+
     slides.push({
       id: nextId(),
       title,
       layout,
       notes,
       parts,
+      ...(excludedSlideKeys && excludedSlideKeys.length > 0 ? { excludedSlideKeys } : {}),
     });
   }
 
@@ -1277,4 +1333,134 @@ export function slideBlocksToDeckParts(
 
   visit(blocks);
   return parts;
+}
+
+/**
+ * Replaces a Logseq block's visible body while preserving any existing property lines
+ * (`key:: val`) and `:LOGBOOK:` drawers so block IDs (`id::`) and metadata stay intact.
+ */
+export function mergeBlockContentPreservingProps(existingRaw: string, newBody: string): string {
+  const preserved: string[] = [];
+  let inFence = false;
+  let inLogbook = false;
+
+  for (const line of existingRaw.split(/\r?\n/)) {
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (!inFence) {
+      if (!inLogbook && /^\s*:LOGBOOK:\s*$/i.test(line)) {
+        inLogbook = true;
+        preserved.push(line);
+        continue;
+      }
+      if (inLogbook) {
+        preserved.push(line);
+        if (/^\s*:END:\s*$/i.test(line)) inLogbook = false;
+        continue;
+      }
+      if (PROP_LINE_RE.test(line)) {
+        preserved.push(line);
+      }
+    }
+  }
+
+  const trimmedBody = newBody.trim();
+  if (preserved.length === 0) return trimmedBody;
+  if (!trimmedBody) return preserved.join('\n');
+  return `${trimmedBody}\n${preserved.join('\n')}`;
+}
+
+/**
+ * Updates, inserts, or removes a single Logseq block property (`key:: value`) without
+ * altering the rest of the block's text or other properties.
+ */
+export function replaceBlockProperty(
+  existingRaw: string,
+  propKey: string,
+  value: string | undefined
+): string {
+  const keyLower = propKey.toLowerCase();
+  const cleanVal = value?.trim();
+  const lines = existingRaw.split(/\r?\n/);
+  const out: string[] = [];
+  let inFence = false;
+  let inLogbook = false;
+  let replaced = false;
+
+  for (const line of lines) {
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      out.push(line);
+      continue;
+    }
+    if (!inFence) {
+      if (!inLogbook && /^\s*:LOGBOOK:\s*$/i.test(line)) {
+        inLogbook = true;
+        out.push(line);
+        continue;
+      }
+      if (inLogbook) {
+        out.push(line);
+        if (/^\s*:END:\s*$/i.test(line)) inLogbook = false;
+        continue;
+      }
+    }
+    const m = !inFence ? line.match(PROP_LINE_RE) : null;
+    if (m && m[1].toLowerCase() === keyLower) {
+      if (cleanVal && !replaced) {
+        out.push(`${propKey}:: ${cleanVal}`);
+        replaced = true;
+      }
+      continue;
+    }
+    out.push(line);
+  }
+
+  if (cleanVal && !replaced) {
+    out.push(`${propKey}:: ${cleanVal}`);
+  }
+  return out.join('\n').trim();
+}
+
+/**
+ * Updates the title line of a Logseq slide header block while preserving heading prefix (`# `),
+ * `#slide` / `[[slide]]` markers, subsequent lines, and block properties.
+ */
+export function replaceSlideTitleInBlock(existingRaw: string, newTitle: string): string {
+  const cleanTitle = newTitle.replace(/\r?\n+/g, ' ').trim();
+  if (!cleanTitle) return existingRaw;
+  const lines = existingRaw.split(/\r?\n/);
+  let inFence = false;
+  let inLogbook = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (!inFence) {
+      if (!inLogbook && /^\s*:LOGBOOK:\s*$/i.test(line)) {
+        inLogbook = true;
+        continue;
+      }
+      if (inLogbook) {
+        if (/^\s*:END:\s*$/i.test(line)) inLogbook = false;
+        continue;
+      }
+      if (PROP_LINE_RE.test(line)) continue;
+    }
+    if (!line.trim()) continue;
+
+    const headingPrefix = line.match(/^(\s*#{1,6}\s+)/)?.[1] ?? '';
+    const hasHashSlide = /(?:^|\s)#slide\b/i.test(line);
+    const hasWikiSlide = /\[\[slide\]\]/i.test(line);
+    const suffix = hasHashSlide ? ' #slide' : hasWikiSlide ? ' [[slide]]' : '';
+    lines[i] = `${headingPrefix}${cleanTitle}${suffix}`;
+    return lines.join('\n');
+  }
+
+  return `# ${cleanTitle}${existingRaw ? `\n${existingRaw}` : ''}`;
 }

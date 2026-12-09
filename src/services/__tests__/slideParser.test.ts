@@ -7,8 +7,12 @@ import {
   collectDeckSourcePages,
   extractSlideImageUrls,
   getDeckGraphPageName,
+  hasMarkdownTable,
+  mergeBlockContentPreservingProps,
   parseBlocksToSlides,
   parseGraphPageToDeck,
+  replaceBlockProperty,
+  replaceSlideTitleInBlock,
   resolveAssetPath,
   slideBlocksToDeckParts,
   stripBlockProperties,
@@ -981,5 +985,176 @@ describe('whole-page live sync, unpacking, drawers, tuples, and Assets.makeUrl',
     });
     expect(unfiltered[0].bodyBlocks[0].content).toBe('{{renderer :better-mermaid}}');
     expect(unfiltered[0].bodyBlocks[2].content).toContain('Internal draft #skip');
+  });
+});
+
+describe('Two-way sync helpers and single sub-slide exclusion', () => {
+  const originalLogseq = (globalThis as any).logseq;
+
+  afterEach(() => {
+    (globalThis as any).logseq = originalLogseq;
+  });
+
+  it('mergeBlockContentPreservingProps preserves id::, properties, and :LOGBOOK: drawers', () => {
+    const raw = 'Old text\nid:: 1234-5678\ncollapsed:: true\n:LOGBOOK:\nCLOCK: [2026-01-01]\n:END:';
+    const merged = mergeBlockContentPreservingProps(raw, 'Updated body\nLine 2');
+    expect(merged).toBe(
+      'Updated body\nLine 2\nid:: 1234-5678\ncollapsed:: true\n:LOGBOOK:\nCLOCK: [2026-01-01]\n:END:'
+    );
+  });
+
+  it('replaceBlockProperty adds, updates, and removes a single property without touching others', () => {
+    const base = '# Slide Title\nid:: abc\nslide-notes:: Old note';
+    expect(replaceBlockProperty(base, 'slide-notes', 'New note')).toBe(
+      '# Slide Title\nid:: abc\nslide-notes:: New note'
+    );
+    expect(replaceBlockProperty(base, 'slide-layout', 'two-column')).toBe(
+      '# Slide Title\nid:: abc\nslide-notes:: Old note\nslide-layout:: two-column'
+    );
+    expect(replaceBlockProperty(base, 'slide-notes', undefined)).toBe('# Slide Title\nid:: abc');
+  });
+
+  it('replaceSlideTitleInBlock preserves heading prefix, #slide tag, body lines, and properties', () => {
+    expect(replaceSlideTitleInBlock('# Old Heading\nid:: 1\nExtra line', 'New Heading')).toBe(
+      '# New Heading\nid:: 1\nExtra line'
+    );
+    expect(replaceSlideTitleInBlock('Topic #slide\nslide-layout:: cover', 'Renamed Topic')).toBe(
+      'Renamed Topic #slide\nslide-layout:: cover'
+    );
+  });
+
+  it('excludes a single sub-slide from a whole-page entry while keeping remaining slides live', async () => {
+    (globalThis as any).logseq = {
+      Editor: {
+        getPageBlocksTree: vi.fn(async () => [
+          { uuid: 's1', content: '# Intro', children: [{ uuid: 'b1', content: 'A', children: [] }] },
+          { uuid: 's2', content: '# Details', children: [{ uuid: 'b2', content: 'B', children: [] }] },
+          { uuid: 's3', content: '# Wrap', children: [{ uuid: 'b3', content: 'C', children: [] }] },
+        ]),
+      },
+    };
+
+    const svc = new LogseqService();
+    const initial = await svc.resolveDeckSlideEntryDetailed({
+      id: 'entry-1',
+      title: 'DemoPage',
+      parts: [{ id: 'p1', kind: 'page', pageName: 'DemoPage', label: 'DemoPage' }],
+    });
+    expect(initial.slides).toHaveLength(3);
+    const secondKey = initial.slides[1].slideKey!;
+    expect(secondKey).toBe('DemoPage::s2');
+
+    const filtered = await svc.resolveDeckSlideEntryDetailed({
+      id: 'entry-1',
+      title: 'DemoPage',
+      parts: [{ id: 'p1', kind: 'page', pageName: 'DemoPage', label: 'DemoPage' }],
+      excludedSlideKeys: [secondKey],
+    });
+    expect(filtered.slides.map((s) => s.title)).toEqual(['Intro', 'Wrap']);
+    expect(filtered.excludedSlides).toEqual([{ slideKey: 'DemoPage::s2', title: 'Details' }]);
+  });
+
+  it('round-trips excludedSlideKeys through graph page serialization and detects flexible tables', () => {
+    expect(hasMarkdownTable('  | A | B |\n  |---+---|\n  | 1 | 2 |')).toBe(true);
+    expect(hasMarkdownTable('A | B\n--- | ---\n1 | 2')).toBe(true);
+
+    const blocks = buildDeckGraphBlocks({
+      id: 'd1',
+      title: 'Synced Deck',
+      theme: 'dark',
+      aspectRatio: '16:9',
+      updatedAt: 0,
+      slides: [
+        {
+          id: 'e1',
+          title: 'DemoPage',
+          parts: [{ id: 'p1', kind: 'page', pageName: 'DemoPage', label: 'DemoPage' }],
+          excludedSlideKeys: ['DemoPage::s2'],
+        },
+      ],
+    });
+    const parsed = parseGraphPageToDeck(
+      'Presentations/Synced Deck',
+      blocks.map((b, i) => ({
+        uuid: `g-${i}`,
+        content: b.content,
+        children: (b.children ?? []).map((c, j) => ({
+          uuid: `g-${i}-${j}`,
+          content: c.content,
+          children: [],
+        })),
+      }))
+    );
+    expect(parsed.slides[0].excludedSlideKeys).toEqual(['DemoPage::s2']);
+  });
+
+  it('DeckStore.addSlide inserts at explicit index (after current slide) or appends at end by default', async () => {
+    (globalThis as any).logseq = {
+      FileStorage: { getItem: vi.fn(async () => null), setItem: vi.fn(async () => {}) },
+    };
+
+    const store = new DeckStore();
+    const deck = await store.createDeck('Insert Order');
+    await store.addSlide(deck.id, 'First');
+    await store.addSlide(deck.id, 'Last');
+    await store.addSlide(deck.id, 'After First', [], undefined, undefined, 1);
+    await store.addSlide(deck.id, 'At Bottom');
+
+    expect(store.getDeck(deck.id)?.slides.map((s) => s.title)).toEqual([
+      'First',
+      'After First',
+      'Last',
+      'At Bottom',
+    ]);
+  });
+
+  it('replaceBlockProperty and replaceSlideTitleInBlock ignore :LOGBOOK: drawer contents', () => {
+    const raw = [
+      ':LOGBOOK:',
+      'CLOCK: [2026-01-01 Thu 10:00:00]',
+      'slide-notes:: fake note inside logbook',
+      ':END:',
+      '# Old Title #slide',
+      'slide-notes:: real note',
+    ].join('\n');
+
+    const withNewProp = replaceBlockProperty(raw, 'slide-notes', 'updated note');
+    expect(withNewProp).toContain('slide-notes:: fake note inside logbook');
+    expect(withNewProp).toContain('slide-notes:: updated note');
+    expect(withNewProp).not.toContain('slide-notes:: real note');
+
+    const withNewTitle = replaceSlideTitleInBlock(raw, 'New Title');
+    expect(withNewTitle).toContain('CLOCK: [2026-01-01 Thu 10:00:00]');
+    expect(withNewTitle).toContain('# New Title #slide');
+    expect(withNewTitle).not.toContain('# Old Title');
+  });
+
+  it('DeckStore.movePartToSlide moves parts between slides and rejects invalid targets', async () => {
+    (globalThis as any).logseq = {
+      FileStorage: { getItem: vi.fn(async () => null), setItem: vi.fn(async () => {}) },
+    };
+
+    const store = new DeckStore();
+    const deck = await store.createDeck('Cross-Slide Move');
+    const s1 = (await store.addSlide(deck.id, 'Slide 1', [
+      { kind: 'custom', label: 'A', customMarkdown: 'A' },
+      { kind: 'custom', label: 'B', customMarkdown: 'B' },
+    ]))!;
+    const s2 = (await store.addSlide(deck.id, 'Slide 2', [
+      { kind: 'custom', label: 'C', customMarkdown: 'C' },
+    ]))!;
+
+    const movedDown = await store.movePartToSlide(deck.id, s1.id, s1.parts[1].id, s2.id, 0);
+    expect(movedDown).toBe(true);
+    expect(s1.parts.map((p) => p.label)).toEqual(['A']);
+    expect(s2.parts.map((p) => p.label)).toEqual(['B', 'C']);
+
+    const movedUp = await store.movePartToSlide(deck.id, s2.id, s2.parts[0].id, s1.id);
+    expect(movedUp).toBe(true);
+    expect(s1.parts.map((p) => p.label)).toEqual(['A', 'B']);
+    expect(s2.parts.map((p) => p.label)).toEqual(['C']);
+
+    expect(await store.movePartToSlide(deck.id, s1.id, s1.parts[0].id, s1.id)).toBe(false);
+    expect(await store.movePartToSlide(deck.id, s1.id, 'missing', s2.id)).toBe(false);
   });
 });

@@ -5,13 +5,18 @@ import type { SlideBlockItem, SlideNode } from '../types';
 import {
   classifyAssetKind,
   countStandaloneImageBlockItems,
+  hasMarkdownTable,
+  isTableHeaderCandidate,
+  isTableSeparatorLine,
   parseMarkdownMediaTarget,
   parseWikilinkMediaTarget,
   resolveAssetPath,
   resolveFallbackFileUrl,
+  type MediaKind,
 } from '../services/slideParser';
 
 let mermaidModule: any = null;
+let lastMermaidTheme: 'light' | 'dark' | null = null;
 let mermaidCounter = 0;
 let placeholderNonce = 0;
 
@@ -51,6 +56,7 @@ function buildMediaHtml(opts: {
   isWikilink?: boolean;
   graphPath?: string;
   assetUrlMap?: ReadonlyMap<string, string>;
+  forceKind?: MediaKind;
 }): { isBlock: boolean; html: string } | null {
   const resolved = resolveAssetPath(
     opts.rawPath,
@@ -71,7 +77,7 @@ function buildMediaHtml(opts: {
   if (opts.widthPx && opts.widthPx > 0) styles.push(`width:${opts.widthPx}px`);
   const styleAttr = styles.length ? ` style="${styles.join(';')}"` : '';
 
-  const kind = classifyAssetKind(opts.rawPath, 'image');
+  const kind = opts.forceKind ?? classifyAssetKind(opts.rawPath, 'image');
   if (kind === 'video') {
     return {
       isBlock: true,
@@ -152,8 +158,21 @@ function renderMath(
   addInline: (html: string) => string,
   addBlock: (html: string) => string
 ): string {
-  let out = src.replace(/\$\$([\s\S]+?)\$\$/g, (_, tex) => {
+  let out = src.replace(/\$\$([\s\S]+?)\$\$/g, (match, tex, offset: number, full: string) => {
+    const lineStart = full.lastIndexOf('\n', offset) + 1;
+    const lineEndIdx = full.indexOf('\n', offset + match.length);
+    const lineEnd = lineEndIdx === -1 ? full.length : lineEndIdx;
+    const containingLine = full.slice(lineStart, lineEnd);
+    const insideTableRow = !match.includes('\n') && containingLine.includes('|');
     try {
+      if (insideTableRow) {
+        return addInline(
+          katex.renderToString(tex.trim(), {
+            displayMode: false,
+            throwOnError: false,
+          })
+        );
+      }
       return `\n\n${addBlock(
         `<div class="lsp-math-block">${katex.renderToString(tex.trim(), {
           displayMode: true,
@@ -161,7 +180,9 @@ function renderMath(
         })}</div>`
       )}\n\n`;
     } catch {
-      return `\n\n${addBlock(`<pre>${escapeHtml(tex)}</pre>`)}\n\n`;
+      return insideTableRow
+        ? addInline(`<code>${escapeHtml(tex)}</code>`)
+        : `\n\n${addBlock(`<pre>${escapeHtml(tex)}</pre>`)}\n\n`;
     }
   });
 
@@ -179,6 +200,68 @@ function renderMath(
   });
 
   return out;
+}
+
+function normalizeTableSeparator(line: string): string {
+  // Convert Org-mode table dividers (|---+---| or |===+===|) to valid GFM table separators
+  return line.trim().replace(/\+/g, '|').replace(/=/g, '-');
+}
+
+export function normalizeMarkdownTables(src: string): string {
+  if (!src.includes('|')) return src;
+  const lines = src.split(/\r?\n/);
+  const out: string[] = [];
+  let inFence = false;
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      out.push(line);
+      i++;
+      continue;
+    }
+
+    if (
+      !inFence &&
+      i + 1 < lines.length &&
+      isTableHeaderCandidate(line) &&
+      isTableSeparatorLine(lines[i + 1])
+    ) {
+      // Ensure a blank line precedes the table so GFM parses it even when text comes right before
+      if (out.length > 0 && out[out.length - 1].trim() !== '') {
+        out.push('');
+      }
+      out.push(line.trim());
+      out.push(normalizeTableSeparator(lines[i + 1]));
+      i += 2;
+
+      while (i < lines.length) {
+        const row = lines[i];
+        if (/^\s*```/.test(row)) break;
+        const trimmedRow = row.trim();
+        if (!trimmedRow || !trimmedRow.includes('|')) break;
+        // Skip extra Org-mode mid-table horizontal rules like |---+---|
+        if (isTableSeparatorLine(trimmedRow)) {
+          i++;
+          continue;
+        }
+        out.push(trimmedRow);
+        i++;
+      }
+
+      if (i < lines.length && lines[i].trim() !== '') {
+        out.push('');
+      }
+      continue;
+    }
+
+    out.push(line);
+    i++;
+  }
+
+  return out.join('\n');
 }
 
 function readHtmlAttr(attrs: string, name: string): string | undefined {
@@ -289,10 +372,11 @@ function preprocessLogseqSyntax(
     if (macroKind.toLowerCase() === 'pdf') {
       return emitMedia(
         buildMediaHtml({
-          rawPath: cleanUrl.endsWith('.pdf') ? cleanUrl : cleanUrl,
+          rawPath: cleanUrl,
           alt: cleanUrl.split(/[\\/]/).pop() || 'PDF',
           graphPath,
           assetUrlMap,
+          forceKind: 'pdf',
         })
       );
     }
@@ -424,14 +508,16 @@ export function renderMarkdownText(
   // 4. Render math before Logseq syntax so LaTeX is not mangled by ==, ^^, #, [[...]]
   text = renderMath(text, addInline, addBlock);
   text = preprocessLogseqSyntax(text, graphPath, assetUrlMap, addInline, addBlock, hideAllTags);
+  text = normalizeMarkdownTables(text);
 
-  // 5. Restore protected code blocks before marked parses markdown (function replacer avoids $ patterns)
-  codeBlocks.forEach((block, idx) => {
-    text = text.replace(`@@LSP${nonce}_CODEBLOCK_${idx}@@`, () => block);
-  });
-  inlineCodes.forEach((code, idx) => {
-    text = text.replace(`@@LSP${nonce}_INLINECODE_${idx}@@`, () => code);
-  });
+  // 5. Restore protected code blocks before marked parses markdown
+  if (codeBlocks.length > 0 || inlineCodes.length > 0) {
+    text = text.replace(
+      new RegExp(`@@LSP${nonce}_(CODEBLOCK|INLINECODE)_(\\d+)@@`, 'g'),
+      (_, kind: string, idxStr: string) =>
+        kind === 'CODEBLOCK' ? codeBlocks[Number(idxStr)] : inlineCodes[Number(idxStr)]
+    );
+  }
 
   const prevGraphPath = activeRenderGraphPath;
   const prevAssetMap = activeRenderAssetMap;
@@ -446,25 +532,41 @@ export function renderMarkdownText(
   }
 
   // 6. Restore trusted generated HTML & mermaid blocks after marked sanitizes raw HTML
-  safeBlock.forEach((snippet, idx) => {
+  if (safeBlock.length > 0 || mermaidBlocks.length > 0) {
     html = html.replace(
-      new RegExp(`(?:<p>)?@@LSP${nonce}_BLOCK_${idx}@@(?:</p>)?`, 'g'),
-      () => snippet
+      new RegExp(`(?:<p>)?@@LSP${nonce}_(BLOCK|MERMAID)_(\\d+)@@(?:</p>)?`, 'g'),
+      (_, kind: string, idxStr: string) => {
+        const idx = Number(idxStr);
+        if (kind === 'BLOCK') return safeBlock[idx];
+        const id = `lsp-mermaid-${++mermaidCounter}`;
+        return `<div class="mermaid lsp-mermaid" id="${id}">${escapeHtml(mermaidBlocks[idx])}</div>`;
+      }
     );
-  });
-  safeInline.forEach((snippet, idx) => {
-    html = html.replace(`@@LSP${nonce}_INLINE_${idx}@@`, () => snippet);
-  });
-  mermaidBlocks.forEach((code, idx) => {
-    const id = `lsp-mermaid-${++mermaidCounter}`;
-    const snippet = `<div class="mermaid lsp-mermaid" id="${id}">${escapeHtml(code)}</div>`;
+  }
+  if (safeInline.length > 0) {
     html = html.replace(
-      new RegExp(`(?:<p>)?@@LSP${nonce}_MERMAID_${idx}@@(?:</p>)?`, 'g'),
-      () => snippet
+      new RegExp(`@@LSP${nonce}_INLINE_(\\d+)@@`, 'g'),
+      (_, idxStr: string) => safeInline[Number(idxStr)]
     );
-  });
+  }
+
+  // Remove empty markdown list items (e.g. from custom markdown with bare `- `)
+  html = html.replace(/<li>\s*(?:<p>\s*<\/p>\s*)*<\/li>/gi, '');
+  html = html.replace(/<(ul|ol)>\s*<\/\1>/gi, '');
 
   return html;
+}
+
+function isEmptyRenderedHtml(html: string): boolean {
+  if (!html || !html.trim()) return true;
+  if (/<(?:img|video|audio|iframe|svg|canvas|table|hr|pre)\b/i.test(html)) {
+    return false;
+  }
+  const plain = html
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/[\s\u200B-\u200D\uFEFF]+/g, '');
+  return plain.length === 0;
 }
 
 function isHeadingBlock(content: string): RegExpMatchArray | null {
@@ -475,7 +577,7 @@ function isStandaloneRichBlock(content: string): boolean {
   const trimmed = content.trim();
   if (!trimmed) return false;
   if (/^```/.test(trimmed)) return true; // code or mermaid
-  if (/^\|.+\|\s*\n\s*\|[-:| ]+\|/.test(trimmed)) return true; // markdown table
+  if (hasMarkdownTable(trimmed)) return true; // markdown / Org table
   if (countStandaloneImageBlockItems(trimmed) > 0) return true; // standalone image(s)
   if (
     /^!\[((?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]\(((?:[^()\n]|\([^()\n]*\))+)\)(?:\{[^}\n]+\})?$/.test(
@@ -491,20 +593,37 @@ function isStandaloneRichBlock(content: string): boolean {
   return false;
 }
 
-function renderNestedBullets(
+function renderNestedBulletItems(
   blocks: SlideBlockItem[],
   graphPath?: string,
   assetUrlMap?: ReadonlyMap<string, string>,
   hideAllTags = false
 ): string {
   if (blocks.length === 0) return '';
-  const items = blocks
+  return blocks
     .map((block) => {
       const contentHtml = renderMarkdownText(block.content, graphPath, assetUrlMap, hideAllTags);
-      const childrenHtml = renderNestedBullets(block.children, graphPath, assetUrlMap, hideAllTags);
-      return `<li class="lsp-bullet-item"><div class="lsp-bullet-content">${contentHtml}</div>${childrenHtml}</li>`;
+      const childItemsHtml = renderNestedBulletItems(block.children, graphPath, assetUrlMap, hideAllTags);
+      if (isEmptyRenderedHtml(contentHtml)) {
+        // Lift non-empty children without rendering an empty bullet point
+        return childItemsHtml;
+      }
+      const childrenHtml = childItemsHtml ? `<ul class="lsp-bullet-list">${childItemsHtml}</ul>` : '';
+      const uuidAttr = block.uuid ? ` data-block-uuid="${escapeHtml(block.uuid)}"` : '';
+      return `<li class="lsp-bullet-item"${uuidAttr}><div class="lsp-bullet-content">${contentHtml}</div>${childrenHtml}</li>`;
     })
+    .filter(Boolean)
     .join('');
+}
+
+function renderNestedBullets(
+  blocks: SlideBlockItem[],
+  graphPath?: string,
+  assetUrlMap?: ReadonlyMap<string, string>,
+  hideAllTags = false
+): string {
+  const items = renderNestedBulletItems(blocks, graphPath, assetUrlMap, hideAllTags);
+  if (!items) return '';
   return `<ul class="lsp-bullet-list">${items}</ul>`;
 }
 
@@ -522,7 +641,8 @@ function renderBodyBlocks(
 
   const flushBullets = () => {
     if (bulletBuffer.length === 0) return;
-    parts.push(renderNestedBullets(bulletBuffer, graphPath, assetUrlMap, hideAllTags));
+    const bulletsHtml = renderNestedBullets(bulletBuffer, graphPath, assetUrlMap, hideAllTags);
+    if (bulletsHtml) parts.push(bulletsHtml);
     bulletBuffer = [];
   };
 
@@ -572,9 +692,14 @@ function renderBodyBlocks(
       ).replace(/^<p>|<\/p>\s*$/g, '');
       const cls = level === 2 ? 'lsp-subtitle' : 'lsp-subsubtitle';
       const childrenHtml = renderBodyBlocks(block.children, graphPath, assetUrlMap, hideAllTags);
-      parts.push(
-        `<div class="lsp-section"><h${level} class="${cls}">${headingText}</h${level}>${childrenHtml}</div>`
-      );
+      const uuidAttr = block.uuid ? ` data-block-uuid="${escapeHtml(block.uuid)}"` : '';
+      if (isEmptyRenderedHtml(headingText)) {
+        if (childrenHtml) parts.push(childrenHtml);
+      } else {
+        parts.push(
+          `<div class="lsp-section"${uuidAttr}><h${level} class="${cls}">${headingText}</h${level}>${childrenHtml}</div>`
+        );
+      }
       continue;
     }
 
@@ -583,7 +708,10 @@ function renderBodyBlocks(
       flushImageGrid();
       const richHtml = renderMarkdownText(block.content, graphPath, assetUrlMap, hideAllTags);
       const childrenHtml = renderBodyBlocks(block.children, graphPath, assetUrlMap, hideAllTags);
-      parts.push(`<div class="lsp-rich-block">${richHtml}${childrenHtml}</div>`);
+      const uuidAttr = block.uuid ? ` data-block-uuid="${escapeHtml(block.uuid)}"` : '';
+      if (!isEmptyRenderedHtml(richHtml) || childrenHtml) {
+        parts.push(`<div class="lsp-rich-block"${uuidAttr}>${richHtml}${childrenHtml}</div>`);
+      }
       continue;
     }
 
@@ -707,12 +835,15 @@ export async function hydrateMermaidDiagrams(
       const mod = await import('mermaid');
       mermaidModule = mod.default;
     }
-    mermaidModule.initialize({
-      startOnLoad: false,
-      theme: theme === 'dark' ? 'dark' : 'default',
-      securityLevel: 'strict',
-    });
-    await mermaidModule.run({ nodes: Array.from(nodes) });
+    if (lastMermaidTheme !== theme) {
+      mermaidModule.initialize({
+        startOnLoad: false,
+        theme: theme === 'dark' ? 'dark' : 'default',
+        securityLevel: 'strict',
+      });
+      lastMermaidTheme = theme;
+    }
+    await mermaidModule.run({ nodes: Array.from(nodes), suppressErrors: true });
   } catch (err) {
     console.warn('[Presentation] Mermaid render error:', err);
   }

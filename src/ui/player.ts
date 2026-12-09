@@ -8,7 +8,6 @@ import {
   hydrateMermaidDiagrams,
   renderSlideHtml,
 } from './renderer';
-import { exportDeckToHtml, printDeckToPdf } from './exporter';
 import { ICONS } from './icons';
 import {
   applyLogseqThemeVars,
@@ -402,20 +401,20 @@ export class PresentationPlayer {
           await LogseqService.getInstance().openPage(slide.sourcePage);
         }
       } else if (action === 'fullscreen') this.toggleFullscreen();
-      else if (action === 'html')
-        await exportDeckToHtml(this.title, this.slides, this.theme, this.graphPath, {
+      else if (action === 'html' || action === 'pdf') {
+        const { exportDeckToHtml, printDeckToPdf } = await import('./exporter');
+        const exportOpts = {
           logseqMode: this.logseqMode,
           aspectRatio: this.aspectRatio,
           assetUrlMap: this.assetUrlMap,
           hideAllTags: this.hideAllTags,
-        });
-      else if (action === 'pdf')
-        await printDeckToPdf(this.title, this.slides, this.theme, this.graphPath, {
-          logseqMode: this.logseqMode,
-          aspectRatio: this.aspectRatio,
-          assetUrlMap: this.assetUrlMap,
-          hideAllTags: this.hideAllTags,
-        });
+        };
+        if (action === 'html') {
+          await exportDeckToHtml(this.title, this.slides, this.theme, this.graphPath, exportOpts);
+        } else {
+          await printDeckToPdf(this.title, this.slides, this.theme, this.graphPath, exportOpts);
+        }
+      }
     });
 
     attachAssetFallbackHandler(el);

@@ -25,6 +25,15 @@ export function makeId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function moveArrayItem<T>(arr: T[], from: number, to: number): boolean {
+  if (from === to || from < 0 || to < 0 || from >= arr.length || to >= arr.length) {
+    return false;
+  }
+  const [item] = arr.splice(from, 1);
+  arr.splice(to, 0, item);
+  return true;
+}
+
 function normalizePart(raw: any, regenerateIds: boolean): DeckContentPart | null {
   if (!raw || typeof raw !== 'object') return null;
   if (raw.kind !== 'page' && raw.kind !== 'block' && raw.kind !== 'custom') return null;
@@ -90,6 +99,11 @@ function normalizeDeck(raw: any, regenerateIds = false): PresentationDeck {
                 .map((p: any) => normalizePart(p, regenerateIds))
                 .filter((p: DeckContentPart | null): p is DeckContentPart => p !== null)
             : [];
+          const excludedSlideKeys = Array.isArray(s.excludedSlideKeys)
+            ? s.excludedSlideKeys
+                .filter((k: unknown): k is string => typeof k === 'string' && Boolean(k.trim()))
+                .map((k: string) => k.trim())
+            : undefined;
           return {
             id: !regenerateIds && typeof s.id === 'string' && s.id ? s.id : makeId(),
             title: typeof s.title === 'string' && s.title ? s.title : 'Untitled Slide',
@@ -99,6 +113,7 @@ function normalizeDeck(raw: any, regenerateIds = false): PresentationDeck {
                 ? s.layout
                 : undefined,
             parts,
+            ...(excludedSlideKeys && excludedSlideKeys.length > 0 ? { excludedSlideKeys } : {}),
           };
         })
     : [];
@@ -228,31 +243,47 @@ export class DeckStore {
     await this.persist();
   }
 
-  async renameDeck(id: string, title: string): Promise<void> {
+  private async mutateDeck<R>(
+    deckId: string,
+    fn: (deck: PresentationDeck) => R | false
+  ): Promise<R | undefined> {
     await this.load();
-    const deck = this.getDeck(id);
-    if (!deck) return;
-    deck.title = title.trim() || deck.title;
+    const deck = this.getDeck(deckId);
+    if (!deck) return undefined;
+    const result = fn(deck);
+    if (result === false) return undefined;
     deck.updatedAt = Date.now();
     await this.persist();
+    return result;
+  }
+
+  private async mutateSlide<R>(
+    deckId: string,
+    slideId: string,
+    fn: (slide: DeckSlideEntry, deck: PresentationDeck) => R | false
+  ): Promise<R | undefined> {
+    return this.mutateDeck(deckId, (deck) => {
+      const slide = deck.slides.find((s) => s.id === slideId);
+      return slide ? fn(slide, deck) : false;
+    });
+  }
+
+  async renameDeck(id: string, title: string): Promise<void> {
+    await this.mutateDeck(id, (deck) => {
+      deck.title = title.trim() || deck.title;
+    });
   }
 
   async updateTheme(id: string, theme: ThemeId): Promise<void> {
-    await this.load();
-    const deck = this.getDeck(id);
-    if (!deck) return;
-    deck.theme = theme;
-    deck.updatedAt = Date.now();
-    await this.persist();
+    await this.mutateDeck(id, (deck) => {
+      deck.theme = theme;
+    });
   }
 
   async updateAspectRatio(id: string, aspectRatio: AspectRatio): Promise<void> {
-    await this.load();
-    const deck = this.getDeck(id);
-    if (!deck) return;
-    deck.aspectRatio = aspectRatio;
-    deck.updatedAt = Date.now();
-    await this.persist();
+    await this.mutateDeck(id, (deck) => {
+      deck.aspectRatio = aspectRatio;
+    });
   }
 
   async addSlide(
@@ -260,22 +291,31 @@ export class DeckStore {
     title: string,
     parts: Omit<DeckContentPart, 'id'>[] = [],
     notes?: string,
-    layout?: SlideLayout
+    layout?: SlideLayout,
+    insertAtIndex?: number
   ): Promise<DeckSlideEntry | null> {
-    await this.load();
-    const deck = this.getDeck(deckId);
-    if (!deck) return null;
-    const entry: DeckSlideEntry = {
-      id: makeId(),
-      title: title.trim() || `Slide ${deck.slides.length + 1}`,
-      notes,
-      layout,
-      parts: parts.map((p) => ({ ...p, id: makeId() })),
-    };
-    deck.slides.push(entry);
-    deck.updatedAt = Date.now();
-    await this.persist();
-    return entry;
+    return (
+      (await this.mutateDeck(deckId, (deck) => {
+        const entry: DeckSlideEntry = {
+          id: makeId(),
+          title: title.trim() || `Slide ${deck.slides.length + 1}`,
+          notes,
+          layout,
+          parts: parts.map((p) => ({ ...p, id: makeId() })),
+        };
+        if (
+          insertAtIndex !== undefined &&
+          Number.isInteger(insertAtIndex) &&
+          insertAtIndex >= 0 &&
+          insertAtIndex <= deck.slides.length
+        ) {
+          deck.slides.splice(insertAtIndex, 0, entry);
+        } else {
+          deck.slides.push(entry);
+        }
+        return entry;
+      })) ?? null
+    );
   }
 
   async updateSlide(
@@ -283,24 +323,39 @@ export class DeckStore {
     slideId: string,
     patch: Partial<Pick<DeckSlideEntry, 'title' | 'notes' | 'layout'>>
   ): Promise<void> {
-    await this.load();
-    const deck = this.getDeck(deckId);
-    const slide = deck?.slides.find((s) => s.id === slideId);
-    if (!deck || !slide) return;
-    if (patch.title !== undefined) slide.title = patch.title;
-    if ('notes' in patch) slide.notes = patch.notes;
-    if ('layout' in patch) slide.layout = patch.layout;
-    deck.updatedAt = Date.now();
-    await this.persist();
+    await this.mutateSlide(deckId, slideId, (slide) => {
+      if (patch.title !== undefined) slide.title = patch.title;
+      if ('notes' in patch) slide.notes = patch.notes;
+      if ('layout' in patch) slide.layout = patch.layout;
+    });
   }
 
   async removeSlide(deckId: string, slideId: string): Promise<void> {
-    await this.load();
-    const deck = this.getDeck(deckId);
-    if (!deck) return;
-    deck.slides = deck.slides.filter((s) => s.id !== slideId);
-    deck.updatedAt = Date.now();
-    await this.persist();
+    await this.mutateDeck(deckId, (deck) => {
+      deck.slides = deck.slides.filter((s) => s.id !== slideId);
+    });
+  }
+
+  async excludeSubSlide(deckId: string, slideId: string, slideKey: string): Promise<void> {
+    if (!slideKey) return;
+    await this.mutateSlide(deckId, slideId, (slide) => {
+      const existing = slide.excludedSlideKeys ?? [];
+      if (existing.includes(slideKey)) return false;
+      slide.excludedSlideKeys = [...existing, slideKey];
+    });
+  }
+
+  async restoreSubSlide(deckId: string, slideId: string, slideKey?: string): Promise<void> {
+    await this.mutateSlide(deckId, slideId, (slide) => {
+      if (!slide.excludedSlideKeys?.length) return false;
+      if (!slideKey) {
+        delete slide.excludedSlideKeys;
+      } else {
+        const next = slide.excludedSlideKeys.filter((k) => k !== slideKey);
+        if (next.length > 0) slide.excludedSlideKeys = next;
+        else delete slide.excludedSlideKeys;
+      }
+    });
   }
 
   async replaceSlideWithSlides(
@@ -313,41 +368,26 @@ export class DeckStore {
       layout?: SlideLayout;
     }>
   ): Promise<DeckSlideEntry[]> {
-    await this.load();
-    const deck = this.getDeck(deckId);
-    if (!deck || replacements.length === 0) return [];
-    const idx = deck.slides.findIndex((s) => s.id === slideId);
-    if (idx < 0) return [];
-    const created: DeckSlideEntry[] = replacements.map((r, i) => ({
-      id: makeId(),
-      title: r.title.trim() || `Slide ${idx + i + 1}`,
-      notes: r.notes,
-      layout: r.layout,
-      parts: r.parts.map((p) => ({ ...p, id: makeId() })),
-    }));
-    deck.slides.splice(idx, 1, ...created);
-    deck.updatedAt = Date.now();
-    await this.persist();
-    return created;
+    if (replacements.length === 0) return [];
+    return (
+      (await this.mutateDeck(deckId, (deck) => {
+        const idx = deck.slides.findIndex((s) => s.id === slideId);
+        if (idx < 0) return false;
+        const created: DeckSlideEntry[] = replacements.map((r, i) => ({
+          id: makeId(),
+          title: r.title.trim() || `Slide ${idx + i + 1}`,
+          notes: r.notes,
+          layout: r.layout,
+          parts: r.parts.map((p) => ({ ...p, id: makeId() })),
+        }));
+        deck.slides.splice(idx, 1, ...created);
+        return created;
+      })) ?? []
+    );
   }
 
   async moveSlide(deckId: string, fromIndex: number, toIndex: number): Promise<void> {
-    await this.load();
-    const deck = this.getDeck(deckId);
-    if (!deck) return;
-    if (
-      fromIndex === toIndex ||
-      fromIndex < 0 ||
-      toIndex < 0 ||
-      fromIndex >= deck.slides.length ||
-      toIndex >= deck.slides.length
-    ) {
-      return;
-    }
-    const [item] = deck.slides.splice(fromIndex, 1);
-    deck.slides.splice(toIndex, 0, item);
-    deck.updatedAt = Date.now();
-    await this.persist();
+    await this.mutateDeck(deckId, (deck) => moveArrayItem(deck.slides, fromIndex, toIndex));
   }
 
   async addPartsToSlide(
@@ -355,25 +395,17 @@ export class DeckStore {
     slideId: string,
     parts: Omit<DeckContentPart, 'id'>[]
   ): Promise<void> {
-    await this.load();
-    const deck = this.getDeck(deckId);
-    const slide = deck?.slides.find((s) => s.id === slideId);
-    if (!deck || !slide) return;
-    for (const p of parts) {
-      slide.parts.push({ ...p, id: makeId() });
-    }
-    deck.updatedAt = Date.now();
-    await this.persist();
+    await this.mutateSlide(deckId, slideId, (slide) => {
+      for (const p of parts) {
+        slide.parts.push({ ...p, id: makeId() });
+      }
+    });
   }
 
   async removePartFromSlide(deckId: string, slideId: string, partId: string): Promise<void> {
-    await this.load();
-    const deck = this.getDeck(deckId);
-    const slide = deck?.slides.find((s) => s.id === slideId);
-    if (!deck || !slide) return;
-    slide.parts = slide.parts.filter((p) => p.id !== partId);
-    deck.updatedAt = Date.now();
-    await this.persist();
+    await this.mutateSlide(deckId, slideId, (slide) => {
+      slide.parts = slide.parts.filter((p) => p.id !== partId);
+    });
   }
 
   async updatePartInSlide(
@@ -382,15 +414,12 @@ export class DeckStore {
     partId: string,
     customMarkdown: string
   ): Promise<void> {
-    await this.load();
-    const deck = this.getDeck(deckId);
-    const slide = deck?.slides.find((s) => s.id === slideId);
-    const part = slide?.parts.find((p) => p.id === partId);
-    if (!deck || !slide || !part || part.kind !== 'custom') return;
-    part.customMarkdown = customMarkdown;
-    part.label = customMarkdown.trim().split('\n')[0].slice(0, 60) || 'Custom block';
-    deck.updatedAt = Date.now();
-    await this.persist();
+    await this.mutateSlide(deckId, slideId, (slide) => {
+      const part = slide.parts.find((p) => p.id === partId);
+      if (!part || part.kind !== 'custom') return false;
+      part.customMarkdown = customMarkdown;
+      part.label = customMarkdown.trim().split('\n')[0].slice(0, 60) || 'Custom block';
+    });
   }
 
   async importDeckJson(rawJson: string): Promise<PresentationDeck> {
@@ -450,22 +479,39 @@ export class DeckStore {
     fromIndex: number,
     toIndex: number
   ): Promise<void> {
-    await this.load();
-    const deck = this.getDeck(deckId);
-    const slide = deck?.slides.find((s) => s.id === slideId);
-    if (!deck || !slide) return;
-    if (
-      fromIndex === toIndex ||
-      fromIndex < 0 ||
-      toIndex < 0 ||
-      fromIndex >= slide.parts.length ||
-      toIndex >= slide.parts.length
-    ) {
-      return;
-    }
-    const [item] = slide.parts.splice(fromIndex, 1);
-    slide.parts.splice(toIndex, 0, item);
-    deck.updatedAt = Date.now();
-    await this.persist();
+    await this.mutateSlide(deckId, slideId, (slide) =>
+      moveArrayItem(slide.parts, fromIndex, toIndex)
+    );
+  }
+
+  async movePartToSlide(
+    deckId: string,
+    fromSlideId: string,
+    partId: string,
+    toSlideId: string,
+    insertAtIndex?: number
+  ): Promise<boolean> {
+    if (fromSlideId === toSlideId) return false;
+    return Boolean(
+      await this.mutateDeck(deckId, (deck) => {
+        const fromSlide = deck.slides.find((s) => s.id === fromSlideId);
+        const toSlide = deck.slides.find((s) => s.id === toSlideId);
+        if (!fromSlide || !toSlide) return false;
+        const partIdx = fromSlide.parts.findIndex((p) => p.id === partId);
+        if (partIdx < 0) return false;
+        const [part] = fromSlide.parts.splice(partIdx, 1);
+        if (
+          insertAtIndex !== undefined &&
+          Number.isInteger(insertAtIndex) &&
+          insertAtIndex >= 0 &&
+          insertAtIndex <= toSlide.parts.length
+        ) {
+          toSlide.parts.splice(insertAtIndex, 0, part);
+        } else {
+          toSlide.parts.push(part);
+        }
+        return true;
+      })
+    );
   }
 }

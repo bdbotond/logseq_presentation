@@ -430,11 +430,7 @@ export async function printDeckToPdf(
 ): Promise<void> {
   const html = await buildStandaloneDocument(title, slides, theme, graphPath, true, options);
   const iframe = document.createElement('iframe');
-  iframe.style.position = 'fixed';
-  iframe.style.width = '0';
-  iframe.style.height = '0';
-  iframe.style.border = '0';
-  iframe.style.opacity = '0';
+  iframe.style.cssText = 'position:fixed;width:0;height:0;border:0;opacity:0';
   document.body.appendChild(iframe);
 
   const win = iframe.contentWindow;

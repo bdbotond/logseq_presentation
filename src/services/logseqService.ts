@@ -15,10 +15,14 @@ import {
   collectSlidesLocalAssetPaths,
   extractMediaReferencesFromText,
   getDeckGraphPageName,
+  hasMarkdownTable,
   hasSlideTag,
   isDividerBlock,
+  mergeBlockContentPreservingProps,
   parseBlocksToSlides,
   parseGraphPageToDeck,
+  replaceBlockProperty,
+  replaceSlideTitleInBlock,
   stripBlockProperties,
   toSlideBlockItems,
   type GraphBlockSpec,
@@ -45,7 +49,7 @@ function detectBlockKind(clean: string): {
 
   if (/^#\s+/.test(first)) return { kind: 'h1', mediaCount };
   if (/^#{2,6}\s+/.test(first)) return { kind: 'h2', mediaCount };
-  if (/^\|.+\|\s*\n\s*\|[-:| ]+\|/.test(clean)) return { kind: 'table', mediaCount };
+  if (hasMarkdownTable(clean)) return { kind: 'table', mediaCount };
   if (/^```/.test(first)) return { kind: 'code' };
   if (EMBED_ANY_RE.test(clean)) return { kind: 'embed', mediaCount };
   if (media.length > 0) return { kind: media[0].kind, mediaCount };
@@ -107,6 +111,7 @@ export interface ExpandedDeckEntryGroup {
   entryIndex: number;
   startIndex: number;
   slides: SlideNode[];
+  excludedSlides: Array<{ slideKey: string; title: string }>;
 }
 
 export class LogseqService {
@@ -390,7 +395,10 @@ export class LogseqService {
     });
   }
 
-  async resolveDeckSlideEntry(entry: DeckSlideEntry): Promise<SlideNode[]> {
+  async resolveDeckSlideEntryDetailed(entry: DeckSlideEntry): Promise<{
+    slides: SlideNode[];
+    excludedSlides: Array<{ slideKey: string; title: string }>;
+  }> {
     // Pure whole-page entry (one or more whole-page parts): expand all slides of every referenced page live
     if (
       entry.parts.length >= 1 &&
@@ -400,11 +408,29 @@ export class LogseqService {
       for (const part of entry.parts) {
         const pageName = part.pageName!;
         const sub = await this.fetchPageSlides(pageName);
-        allPageSlides.push(...sub);
+        for (const s of sub) {
+          s.slideKey = `${pageName}::${s.id}`;
+          allPageSlides.push(s);
+        }
       }
 
-      if (entry.parts.length === 1 && allPageSlides.length === 1) {
-        const single = allPageSlides[0];
+      const excludedSet = new Set(entry.excludedSlideKeys ?? []);
+      const excludedSlides: Array<{ slideKey: string; title: string }> = [];
+      const visibleSlides: SlideNode[] = [];
+      for (const s of allPageSlides) {
+        if (s.slideKey && excludedSet.has(s.slideKey)) {
+          excludedSlides.push({ slideKey: s.slideKey, title: s.title });
+        } else {
+          visibleSlides.push(s);
+        }
+      }
+
+      if (visibleSlides.length === 0) {
+        return { slides: [], excludedSlides };
+      }
+
+      if (entry.parts.length === 1 && visibleSlides.length === 1 && excludedSlides.length === 0) {
+        const single = visibleSlides[0];
         const partPageName = entry.parts[0].pageName!.trim();
         const entryTitle = entry.title.trim();
         const hasCustomTitle =
@@ -417,41 +443,44 @@ export class LogseqService {
         const mergedNotes = [entry.notes?.trim(), single.notes?.trim()]
           .filter(Boolean)
           .join('\n') || undefined;
-        return [
-          {
-            ...single,
-            id: entry.id,
-            title: resolvedTitle,
-            notes: mergedNotes,
-            layout: entry.layout ?? single.layout,
-          },
-        ];
+        return {
+          slides: [
+            {
+              ...single,
+              id: entry.id,
+              title: resolvedTitle,
+              notes: mergedNotes,
+              layout: entry.layout ?? single.layout,
+            },
+          ],
+          excludedSlides,
+        };
       }
 
-      for (let i = 0; i < allPageSlides.length; i++) {
-        const s = allPageSlides[i];
+      for (let i = 0; i < visibleSlides.length; i++) {
+        const s = visibleSlides[i];
         s.id = i === 0 ? entry.id : `${entry.id}-${i}`;
         if (entry.layout && !s.layout) {
           s.layout = entry.layout;
         }
       }
-      if (entry.parts.length === 1 && allPageSlides[0]) {
+      if (entry.parts.length === 1 && visibleSlides[0]) {
         const partPageName = entry.parts[0].pageName!.trim();
         const entryTitle = entry.title.trim();
         if (
           entryTitle &&
           entryTitle.toLowerCase() !== partPageName.toLowerCase() &&
-          !allPageSlides[0].explicitTitle
+          !visibleSlides[0].explicitTitle
         ) {
-          allPageSlides[0].title = entryTitle;
+          visibleSlides[0].title = entryTitle;
         }
       }
-      if (entry.notes?.trim() && allPageSlides[0]) {
-        allPageSlides[0].notes = allPageSlides[0].notes
-          ? `${entry.notes.trim()}\n${allPageSlides[0].notes}`
+      if (entry.notes?.trim() && visibleSlides[0]) {
+        visibleSlides[0].notes = visibleSlides[0].notes
+          ? `${entry.notes.trim()}\n${visibleSlides[0].notes}`
           : entry.notes.trim();
       }
-      return allPageSlides;
+      return { slides: visibleSlides, excludedSlides };
     }
 
     // Composite slide built from selected blocks, page parts, and/or custom markdown
@@ -462,6 +491,7 @@ export class LogseqService {
     }
     let sourceUuid: string | undefined;
     let sourcePage: string | undefined;
+    let liveHeaderTitle: string | undefined;
 
     for (let partIdx = 0; partIdx < entry.parts.length; partIdx++) {
       const part = entry.parts[partIdx];
@@ -504,6 +534,9 @@ export class LogseqService {
               (headerTitle.toLowerCase() === entry.title.trim().toLowerCase() ||
                 (partIdx === 0 && entry.parts.length === 1))
             ) {
+              if (partIdx === 0 && entry.parts.length === 1 && headerTitle) {
+                liveHeaderTitle = headerTitle;
+              }
               const propNote =
                 (typeof resolved.properties?.slideNotes === 'string' && resolved.properties.slideNotes.trim()) ||
                 (typeof resolved.properties?.['slide-notes'] === 'string' &&
@@ -555,17 +588,25 @@ export class LogseqService {
       }
     }
 
-    return autoSplitLongSlides([
-      {
-        id: entry.id,
-        title: entry.title || 'Untitled Slide',
-        bodyBlocks,
-        notes: extractedNotes.length > 0 ? extractedNotes.join('\n') : undefined,
-        layout: entry.layout,
-        sourcePage,
-        sourceUuid,
-      },
-    ]);
+    return {
+      slides: autoSplitLongSlides([
+        {
+          id: entry.id,
+          title: liveHeaderTitle || entry.title || 'Untitled Slide',
+          bodyBlocks,
+          notes: extractedNotes.length > 0 ? extractedNotes.join('\n') : undefined,
+          layout: entry.layout,
+          sourcePage,
+          sourceUuid,
+        },
+      ]),
+      excludedSlides: [],
+    };
+  }
+
+  async resolveDeckSlideEntry(entry: DeckSlideEntry): Promise<SlideNode[]> {
+    const { slides } = await this.resolveDeckSlideEntryDetailed(entry);
+    return slides;
   }
 
   async resolveExpandedDeckOutline(deck: PresentationDeck): Promise<{
@@ -581,29 +622,18 @@ export class LogseqService {
       const entry = deck.slides[entryIndex];
       const startIndex = slides.length;
       slideStartIndices.push(startIndex);
-      const resolved = await this.resolveDeckSlideEntry(entry);
+      const { slides: resolved, excludedSlides } = await this.resolveDeckSlideEntryDetailed(entry);
       slides.push(...resolved);
       groups.push({
         entry,
         entryIndex,
         startIndex,
         slides: resolved,
+        excludedSlides,
       });
     }
 
     return { slides, slideStartIndices, groups };
-  }
-
-  async fetchDeckSlidesWithOffsets(
-    deck: PresentationDeck
-  ): Promise<{ slides: SlideNode[]; slideStartIndices: number[] }> {
-    const { slides, slideStartIndices } = await this.resolveExpandedDeckOutline(deck);
-    return { slides, slideStartIndices };
-  }
-
-  async fetchDeckSlides(deck: PresentationDeck): Promise<SlideNode[]> {
-    const { slides } = await this.resolveExpandedDeckOutline(deck);
-    return slides;
   }
 
   async openPage(pageName: string): Promise<void> {
@@ -627,6 +657,102 @@ export class LogseqService {
       await logseq.Editor.scrollToBlockInPage(uuid, uuid);
     } catch {
       await logseq.App.pushState('page', { name: uuid });
+    }
+  }
+
+  async getBlockEditableContent(
+    uuid: string
+  ): Promise<{ body: string; raw: string; pageName?: string } | null> {
+    try {
+      const blk = (await logseq.Editor.getBlock(uuid)) as any;
+      if (!blk || typeof blk.content !== 'string') return null;
+      const { clean } = stripBlockProperties(blk.content);
+      let pageName: string | undefined;
+      if (blk.page?.id) {
+        const page = (await logseq.Editor.getPage(blk.page.id)) as any;
+        pageName = extractPageName(page) ?? undefined;
+      }
+      return { body: clean, raw: blk.content, pageName };
+    } catch {
+      return null;
+    }
+  }
+
+  private async transformBlockContent(
+    uuid: string,
+    transform: (raw: string) => string
+  ): Promise<boolean> {
+    try {
+      const blk = (await logseq.Editor.getBlock(uuid)) as any;
+      if (!blk) return false;
+      const existingRaw = typeof blk.content === 'string' ? blk.content : '';
+      const updated = transform(existingRaw);
+      if (updated === existingRaw) return true;
+      await logseq.Editor.updateBlock(uuid, updated);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async updateBlockBody(uuid: string, newBody: string): Promise<boolean> {
+    return this.transformBlockContent(uuid, (raw) =>
+      mergeBlockContentPreservingProps(raw, newBody)
+    );
+  }
+
+  async updateBlockProperty(
+    uuid: string,
+    propKey: string,
+    value: string | undefined
+  ): Promise<boolean> {
+    return this.transformBlockContent(uuid, (raw) =>
+      replaceBlockProperty(raw, propKey, value)
+    );
+  }
+
+  async updateSlideTitleOnPage(sourceUuid: string, newTitle: string): Promise<boolean> {
+    return this.transformBlockContent(sourceUuid, (raw) =>
+      replaceSlideTitleInBlock(raw, newTitle)
+    );
+  }
+
+  async appendBlockToSource(opts: {
+    sourcePage?: string;
+    parentUuid?: string;
+    content: string;
+  }): Promise<{ uuid: string; pageName?: string } | null> {
+    const text = opts.content.trim();
+    if (!text) return null;
+    try {
+      if (opts.parentUuid) {
+        const inserted = (await logseq.Editor.insertBlock(opts.parentUuid, text, {
+          sibling: false,
+        })) as { uuid?: string } | null;
+        if (inserted?.uuid) {
+          return { uuid: inserted.uuid, pageName: opts.sourcePage };
+        }
+      }
+      if (opts.sourcePage) {
+        const appended = (await logseq.Editor.appendBlockInPage(opts.sourcePage, text)) as {
+          uuid?: string;
+        } | null;
+        if (appended?.uuid) {
+          return { uuid: appended.uuid, pageName: opts.sourcePage };
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  async deleteBlockFromPage(uuid: string): Promise<boolean> {
+    try {
+      await logseq.Editor.removeBlock(uuid);
+      return true;
+    } catch {
+      return false;
     }
   }
 

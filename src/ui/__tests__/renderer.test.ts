@@ -177,4 +177,61 @@ describe('Logseq universal media syntax, Assets.makeUrl fallback, and image grid
     expect(hidden).toContain('#4f46e5');
     expect(hidden).toContain('<code>#code-tag</code>');
   });
+
+  it('renders indented, Org-mode, outer-pipe-less, preceded-by-text, and math-in-cell tables', () => {
+    const indented = renderMarkdownText('    | Col A | Col B |\n    |---|---|\n    | 1 | 2 |');
+    expect(indented).toContain('<table>');
+    expect(indented).toContain('<th>Col A</th>');
+    expect(indented).toContain('<td>2</td>');
+
+    const orgTable = renderMarkdownText('| Name | Val |\n|---+---|\n| X | 10 |\n|===+===|\n| Y | 20 |');
+    expect(orgTable).toContain('<table>');
+    expect(orgTable).toContain('<td>X</td>');
+    expect(orgTable).toContain('<td>20</td>');
+
+    const noOuterPipes = renderMarkdownText('Key | Value\n--- | ---\nfoo | bar');
+    expect(noOuterPipes).toContain('<table>');
+    expect(noOuterPipes).toContain('<td>bar</td>');
+
+    const precededByText = renderMarkdownText('Summary:\n| Metric | Score |\n|---|---|\n| Speed | 99 |');
+    expect(precededByText).toContain('<p>Summary:</p>');
+    expect(precededByText).toContain('<table>');
+    expect(precededByText).toContain('<td>99</td>');
+
+    const mathAndWiki = renderMarkdownText('| Expr | Ref |\n|---|---|\n| $$x^2$$ | [[Page A]] |');
+    expect(mathAndWiki).toContain('<table>');
+    expect(mathAndWiki).toContain('katex');
+    expect(mathAndWiki).toContain('lsp-page-ref');
+  });
+
+  it('omits empty bullet points when blocks become empty after hiding tags or whitespace', () => {
+    const html = renderSlideHtml(
+      {
+        id: 'empty-bullets',
+        title: 'Clean List',
+        bodyBlocks: [
+          { uuid: 'u1', content: '#only-tag', children: [] },
+          {
+            uuid: 'u2',
+            content: '#wrapper-tag',
+            children: [{ uuid: 'u3', content: 'Visible child', children: [] }],
+          },
+          { uuid: 'u4', content: '   \u200B  ', children: [] },
+          { uuid: 'u5', content: '- \n- Keep me', children: [] },
+        ],
+      },
+      undefined,
+      { hideAllTags: true }
+    );
+    expect(html).not.toMatch(/<li[^>]*>\s*(?:<div[^>]*>\s*(?:<p>\s*<\/p>)?\s*<\/div>)?\s*<\/li>/);
+    expect(html).toContain('Visible child');
+    expect(html).toContain('Keep me');
+    expect(html).toContain('data-block-uuid="u3"');
+  });
+
+  it('renders {{pdf ...}} macro without .pdf extension as a PDF iframe embed', () => {
+    const html = renderMarkdownText('{{pdf https://example.com/document}}');
+    expect(html).toContain('<div class="lsp-pdf-embed"><iframe src="https://example.com/document"');
+    expect(html).not.toContain('<img');
+  });
 });

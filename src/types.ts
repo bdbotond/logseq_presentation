@@ -33,6 +33,7 @@ export interface SlideNode {
   sourcePage?: string;
   sourceUuid?: string;
   explicitTitle?: boolean;
+  slideKey?: string;
 }
 
 export interface PageBlockOutlineItem {
@@ -60,6 +61,7 @@ export interface DeckSlideEntry {
   notes?: string;
   layout?: SlideLayout;
   parts: DeckContentPart[];
+  excludedSlideKeys?: string[];
 }
 
 export interface PresentationDeck {

@@ -328,6 +328,12 @@ body {
 }
 
 /* Tables, Images, Code, Math, Mermaid, Video */
+.lsp-rich-block,
+.lsp-bullet-content {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
 .lsp-slide-body table,
 .lsp-export-slide table {
   width: 100%;
@@ -1566,4 +1572,70 @@ body {
 .lsp-empty-hint-sm {
   padding: 8px;
   text-align: left;
+}
+
+/* Hidden sub-slides restore bar */
+.lsp-hidden-slides-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 8px;
+  margin-bottom: 8px;
+  border-radius: 6px;
+  background: var(--lsp-code-bg);
+  border: 1px dashed var(--lsp-border);
+  font-size: 11px;
+}
+
+.lsp-hidden-slides-label {
+  color: var(--lsp-muted);
+  font-weight: 600;
+}
+
+.lsp-hidden-slides-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  flex: 1;
+}
+
+.lsp-hidden-slide-chip {
+  padding: 2px 7px;
+  font-size: 11px;
+  border-radius: 999px;
+  border: 1px solid var(--lsp-border);
+  background: var(--lsp-surface);
+  color: var(--lsp-text);
+  cursor: pointer;
+}
+
+.lsp-hidden-slide-chip:hover {
+  border-color: var(--lsp-accent);
+  color: var(--lsp-accent);
+}
+
+/* Two-way synced block editor banner & preview affordance */
+.lsp-sync-edit-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  margin-bottom: 6px;
+  border-radius: 6px;
+  background: rgba(59, 130, 246, 0.12);
+  border: 1px solid var(--lsp-accent);
+  font-size: 11px;
+}
+
+#lsp-live-preview [data-block-uuid] {
+  cursor: pointer;
+  border-radius: 4px;
+  transition: outline-color 0.12s ease, background-color 0.12s ease;
+}
+
+#lsp-live-preview [data-block-uuid]:hover {
+  outline: 1px dashed var(--lsp-accent);
+  outline-offset: 2px;
 }
