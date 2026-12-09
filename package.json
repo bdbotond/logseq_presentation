@@ -1,6 +1,6 @@
 {
   "name": "logseq-presentation",
-  "version": "1.1.0",
+  "version": "1.1.6",
   "description": "Logseq plugin to convert pages into presentations, manage slide decks in a side panel, and export to HTML/PDF",
   "author": "bdbotond",
   "license": "MIT",
